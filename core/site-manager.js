@@ -16,7 +16,10 @@ export function getWebsiteKey(value) {
   try {
     const url = new URL(value);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    return url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+    // ChatGPT is the workspace host, not a user Website relationship.
+    if (hostname === "chatgpt.com") return null;
+    return hostname;
   } catch {
     return null;
   }
@@ -46,7 +49,56 @@ export async function getWebsiteBindingsByConversation(db, conversationId) {
   const tx = db.transaction(["websiteBindings"], "readonly");
   const request = tx.objectStore("websiteBindings").index("byConversationId").getAll(conversationId);
   const [result] = await Promise.all([requestToPromise(request), transactionDone(tx)]);
-  return result || [];
+  return (result || []).sort((a, b) =>
+    (b.lastVisitedAt || b.updatedAt || 0) - (a.lastVisitedAt || a.updatedAt || 0)
+  );
+}
+
+/**
+ * Update the last concrete page for a Website only when its current binding
+ * still points to the supplied Conversation. This prevents stale Tabs from
+ * overwriting a newer Website -> GPT relationship.
+ */
+export function recordWebsitePage(db, { websiteKey, conversationId, pageUrl, visitedAt = Date.now() }) {
+  if (!websiteKey || !conversationId || typeof pageUrl !== "string") {
+    return Promise.resolve(false);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(pageUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return Promise.resolve(false);
+    if (getWebsiteKey(parsed.href) !== websiteKey) return Promise.resolve(false);
+    parsed.username = "";
+    parsed.password = "";
+    // Remove common tracking parameters while preserving application routing parameters.
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (/^(utm_[a-z0-9_]+|gclid|dclid|fbclid|msclkid|mc_cid|mc_eid)$/i.test(key)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+  } catch {
+    return Promise.resolve(false);
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["websiteBindings"], "readwrite");
+    const store = tx.objectStore("websiteBindings");
+    const request = store.get(websiteKey);
+    let updated = false;
+    request.onsuccess = () => {
+      const binding = request.result || null;
+      if (!binding || binding.conversationId !== conversationId) return;
+      binding.lastPageUrl = parsed.href;
+      binding.lastVisitedAt = visitedAt;
+      binding.updatedAt = Date.now();
+      store.put(binding);
+      updated = true;
+    };
+    request.onerror = () => tx.abort();
+    tx.oncomplete = () => resolve(updated);
+    tx.onabort = () => reject(tx.error || new Error("Website page tracking failed."));
+  });
 }
 
 export async function getCreationClaim(db, websiteKey) {
@@ -127,10 +179,11 @@ function settleDisplacedSession({ sessions, bindings, contexts, displacedSession
  * Add or replace exactly one Website -> Conversation binding.
  * Existing bindings for the same Conversation on other websites are retained.
  */
-export function bindConversationToWebsite(db, conversationId, websiteKey) {
+export function bindConversationToWebsite(db, conversationId, websiteKey, pageUrl = null) {
   return commitWebsiteBinding(db, {
     conversationId,
     websiteKey,
+    pageUrl,
     allowReplace: true,
     recordWinner: false,
     respectWinnerClaim: false
@@ -165,7 +218,8 @@ export function commitWebsiteBinding(db, {
   allowReplace = false,
   recordWinner = true,
   respectWinnerClaim = true,
-  tabId = null
+  tabId = null,
+  pageUrl = null
 }) {
   if (!conversationId || !websiteKey) {
     return Promise.reject(new Error("Invalid conversation or website key."));
@@ -232,6 +286,27 @@ export function commitWebsiteBinding(db, {
       }
 
       if (binding?.conversationId === conversationId) {
+        if (typeof pageUrl === "string") {
+          try {
+            const parsedPage = new URL(pageUrl);
+            if (
+              (parsedPage.protocol === "http:" || parsedPage.protocol === "https:") &&
+              getWebsiteKey(parsedPage.href) === websiteKey
+            ) {
+              parsedPage.username = "";
+              parsedPage.password = "";
+              for (const key of [...parsedPage.searchParams.keys()]) {
+                if (/^(utm_[a-z0-9_]+|gclid|dclid|fbclid|msclkid|mc_cid|mc_eid)$/i.test(key)) {
+                  parsedPage.searchParams.delete(key);
+                }
+              }
+              binding.lastPageUrl = parsedPage.href;
+              binding.lastVisitedAt = now;
+            }
+          } catch {}
+        }
+        binding.updatedAt = now;
+        bindings.put(binding);
         session.status = "bound";
         session.everBound = true;
         session.updatedAt = now;
@@ -254,7 +329,32 @@ export function commitWebsiteBinding(db, {
           });
         }
 
-        bindings.put({ websiteKey, conversationId, updatedAt: now });
+        let lastPageUrl = null;
+        try {
+          if (typeof pageUrl === "string") {
+            const parsedPage = new URL(pageUrl);
+            if (
+              (parsedPage.protocol === "http:" || parsedPage.protocol === "https:") &&
+              getWebsiteKey(parsedPage.href) === websiteKey
+            ) {
+              parsedPage.username = "";
+              parsedPage.password = "";
+              for (const key of [...parsedPage.searchParams.keys()]) {
+                if (/^(utm_[a-z0-9_]+|gclid|dclid|fbclid|msclkid|mc_cid|mc_eid)$/i.test(key)) {
+                  parsedPage.searchParams.delete(key);
+                }
+              }
+              lastPageUrl = parsedPage.href;
+            }
+          }
+        } catch {}
+        bindings.put({
+          websiteKey,
+          conversationId,
+          lastPageUrl,
+          lastVisitedAt: now,
+          updatedAt: now
+        });
         session.status = "bound";
         session.everBound = true;
         session.updatedAt = now;

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Linked to this chat</title>
+  <link rel="stylesheet" href="./launcher.css">
+  <script src="./launcher.js"></script>
+</head>
+<body>
+  <main class="launcher-shell">
+    <header class="launcher-header">
+      <div class="eyebrow">IMMERSIVE CHATGPT</div>
+      <h1>Linked to this chat</h1>
+      <p>Continue where you left off.</p>
+    </header>
+    <section id="website-list" class="website-list" aria-live="polite"></section>
+    <section id="empty-state" class="empty-state" hidden>
+      <div class="empty-icon" aria-hidden="true">↗</div>
+      <h2>No websites linked yet</h2>
+      <p>Connect this conversation to a website to continue working across both.</p>
+      <button id="link-chat" class="primary-button" type="button">Link this chat to a website</button>
+      <p class="helper">After selecting this, open a website in this tab. The latest website you open will be linked to this chat.</p>
+    </section>
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+  </main>
+</body>
+</html>

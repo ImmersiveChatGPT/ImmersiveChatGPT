@@ -10,10 +10,12 @@ import {
   getWebsiteKey,
   getConversationId,
   getWebsiteBinding,
+  getWebsiteBindingsByConversation,
   getChatSessionByWebsite,
   getCreationClaim,
   bindConversationToWebsite,
   commitWebsiteBinding,
+  recordWebsitePage,
   deleteSessionIfUnreferenced
 } from "./core/site-manager.js";
 
@@ -241,7 +243,7 @@ function isTrustedAppMessage(sender) {
     return false;
   }
 
-  return sender.url.startsWith(chrome.runtime.getURL("app/app.html"));
+  return sender.url.startsWith(chrome.runtime.getURL("app/"));
 }
 
 function getMessageTabId(message, sender) {
@@ -426,7 +428,8 @@ async function captureChatGPTUrl(tabId, rawChatUrl) {
       // an explicit choice; only unassigned/pending Tabs are subject to the
       // first-URL-wins race lock.
       respectWinnerClaim: !isSwitchingConversationInExistingTab,
-      tabId
+      tabId,
+      pageUrl: tab?.url || null
     });
 
     if (!committed.committed) {
@@ -510,7 +513,7 @@ async function updateOrAttachWinner(db, tabId, winner, websiteKey) {
  * Navigations to chrome://newtab, about:blank, and other non-HTTP(S) pages
  * intentionally do not remove the previous website binding.
  */
-async function handleTabWebsiteNavigation(tabId, url) {
+async function handleTabWebsiteNavigation(tabId, url, { isActive = true } = {}) {
   const websiteKey = getWebsiteKey(url);
   const db = await getDatabase();
   const context = await getTabContext(db, tabId);
@@ -529,6 +532,21 @@ async function handleTabWebsiteNavigation(tabId, url) {
     websiteKey
   }).catch(() => {});
 
+  // ChatGPT is the workspace host, not a Website. Its real conversation
+  // routes use the Website Launcher; its new-chat home does not use a Side Panel.
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" && parsed.hostname === "chatgpt.com") {
+      const conversationId = getConversationId(parsed.href);
+      if (conversationId) {
+        const launcherPath = `app/launcher.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
+        await chrome.sidePanel.setOptions({ tabId, path: launcherPath, enabled: true }).catch(() => {});
+      } else if (parsed.pathname === "/" || parsed.pathname === "") {
+        await chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
+      }
+    }
+  } catch {}
+
   // Browser-internal pages do not erase an established Website binding for
   // ordinary sessions. A pending replacement is different: it follows the
   // Tab's latest location, so a non-website page clears its target Website.
@@ -538,6 +556,11 @@ async function handleTabWebsiteNavigation(tabId, url) {
       console.log("[Immersive ChatGPT] Pending replacement has no Website target:", { tabId });
     }
     return;
+  }
+
+  if (context?.conversationId || context?.pendingReplacement) {
+    const normalPanelPath = `app/app.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
+    await chrome.sidePanel.setOptions({ tabId, path: normalPanelPath, enabled: true }).catch(() => {});
   }
 
   if (context?.pendingReplacement) {
@@ -565,6 +588,13 @@ async function handleTabWebsiteNavigation(tabId, url) {
         conversationId: websiteSession.conversationId
       });
       await updateTabActivity(db, tabId);
+      if (isActive) {
+        await recordWebsitePage(db, {
+          websiteKey,
+          conversationId: websiteSession.conversationId,
+          pageUrl: url
+        });
+      }
       const savedSession = await getSession(db, websiteSession.conversationId);
       chrome.runtime.sendMessage({
         type: "TAB_SESSION_RESOLVED",
@@ -603,7 +633,12 @@ async function handleTabWebsiteNavigation(tabId, url) {
   }
 
   if (!bindingAlreadyMatches) {
-    const result = await bindConversationToWebsite(db, session.conversationId, websiteKey);
+    const result = await bindConversationToWebsite(
+      db,
+      session.conversationId,
+      websiteKey,
+      isActive ? url : null
+    );
     console.log("[Immersive ChatGPT] Website binding added or replaced:", {
       tabId,
       role: getRole(session, tabId),
@@ -611,6 +646,12 @@ async function handleTabWebsiteNavigation(tabId, url) {
       websiteKey,
       displacedConversationId: result.replacedConversationId || null,
       conflict: result.conflict === true
+    });
+  } else if (isActive) {
+    await recordWebsitePage(db, {
+      websiteKey,
+      conversationId: session.conversationId,
+      pageUrl: url
     });
   }
 
@@ -700,6 +741,164 @@ async function adoptWebsiteSession(tabId, websiteKey, conversationId) {
 }
 
 
+
+/* =========================================
+   4C. ChatGPT Main-Page Website Launcher
+========================================= */
+
+function getConversationFromTabUrl(url) {
+  return getConversationId(url || "");
+}
+
+async function getChatLauncherState(tabId) {
+  const db = await getDatabase();
+  const tab = await chrome.tabs.get(tabId);
+  const conversationId = getConversationFromTabUrl(tab.url || tab.pendingUrl || "");
+  if (!conversationId) {
+    return { success: true, isConversation: false, websites: [] };
+  }
+
+  const chatUrl = `https://chatgpt.com/c/${conversationId}`;
+  await registerChatSession(db, { tabId, chatUrl });
+  let bindings = await getWebsiteBindingsByConversation(db, conversationId);
+  const liveTabs = await chrome.tabs.query({});
+  for (const binding of bindings) {
+    if (binding.websiteKey === "chatgpt.com" || binding.lastPageUrl) continue;
+    const candidates = [];
+    for (const candidate of liveTabs) {
+      if (!Number.isInteger(candidate.id)) continue;
+      if (getWebsiteKey(candidate.url || candidate.pendingUrl || "") !== binding.websiteKey) continue;
+      const candidateContext = await getTabContext(db, candidate.id);
+      if (candidateContext?.conversationId === conversationId && !candidateContext.pendingReplacement) {
+        candidates.push(candidate);
+      }
+    }
+    candidates.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    if (candidates[0]) {
+      await recordWebsitePage(db, {
+        websiteKey: binding.websiteKey,
+        conversationId,
+        pageUrl: candidates[0].url || candidates[0].pendingUrl || "",
+        visitedAt: candidates[0].lastAccessed || Date.now()
+      });
+    }
+  }
+
+  bindings = await getWebsiteBindingsByConversation(db, conversationId);
+  const websites = bindings
+    .filter(binding => binding.websiteKey !== "chatgpt.com")
+    .sort((a, b) =>
+      (b.lastVisitedAt || b.updatedAt || 0) - (a.lastVisitedAt || a.updatedAt || 0)
+    )
+    .slice(0, 5)
+    .map(binding => {
+      let pageUrl = binding.lastPageUrl || `https://${binding.websiteKey}/`;
+      try {
+        const parsed = new URL(pageUrl);
+        if (
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+          getWebsiteKey(parsed.href) !== binding.websiteKey
+        ) pageUrl = `https://${binding.websiteKey}/`;
+      } catch {
+        pageUrl = `https://${binding.websiteKey}/`;
+      }
+
+      const firstPart = binding.websiteKey.split(".")[0] || binding.websiteKey;
+      const brandLabels = {
+        linkedin: "LinkedIn",
+        youtube: "YouTube",
+        mail: "Gmail",
+        drive: "Google Drive",
+        docs: "Google Docs"
+      };
+      const label = brandLabels[firstPart.toLowerCase()] || firstPart.split(/[-_]/).filter(Boolean)
+        .map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
+      let pathLabel = binding.websiteKey;
+      try {
+        const parsed = new URL(pageUrl);
+        pathLabel = parsed.pathname.length > 1 ? parsed.pathname : parsed.hostname;
+      } catch {}
+
+      return {
+        websiteKey: binding.websiteKey,
+        label,
+        pageUrl,
+        pathLabel,
+        lastVisitedAt: binding.lastVisitedAt || binding.updatedAt || 0
+      };
+    });
+
+  return { success: true, isConversation: true, conversationId, websites };
+}
+
+async function linkCurrentChatToWebsiteFlow(tabId) {
+  const db = await getDatabase();
+  const tab = await chrome.tabs.get(tabId);
+  const conversationId = getConversationFromTabUrl(tab.url || tab.pendingUrl || "");
+  if (!conversationId) return { success: false, reason: "not-a-chatgpt-conversation" };
+
+  const existingBindings = await getWebsiteBindingsByConversation(db, conversationId);
+  if (existingBindings.length > 0) {
+    return { success: false, reason: "already-linked", websitesCount: existingBindings.length };
+  }
+
+  await registerChatSession(db, {
+    tabId,
+    chatUrl: `https://chatgpt.com/c/${conversationId}`
+  });
+  await replaceTabSession(db, { tabId, conversationId });
+
+  console.log("[Immersive ChatGPT] Website linking armed:", { tabId, conversationId });
+  return {
+    success: true,
+    conversationId,
+    message: "Open a website in this Tab. The latest website you navigate to will be linked to this chat."
+  };
+}
+
+async function openLinkedWebsite(tabId, conversationId, websiteKey) {
+  const db = await getDatabase();
+  const tab = await chrome.tabs.get(tabId);
+  const currentConversationId = getConversationFromTabUrl(tab.url || tab.pendingUrl || "");
+  if (!currentConversationId || currentConversationId !== conversationId) {
+    return { success: false, reason: "chat-changed" };
+  }
+
+  const binding = await getWebsiteBinding(db, websiteKey);
+  if (!binding || binding.conversationId !== conversationId) {
+    return { success: false, reason: "binding-changed" };
+  }
+
+  let destination = binding.lastPageUrl || `https://${websiteKey}/`;
+  try {
+    const parsed = new URL(destination);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      getWebsiteKey(parsed.href) !== websiteKey
+    ) destination = `https://${websiteKey}/`;
+  } catch {
+    destination = `https://${websiteKey}/`;
+  }
+
+  if (!(await getSession(db, conversationId))) {
+    await registerChatSession(db, {
+      tabId,
+      chatUrl: `https://chatgpt.com/c/${conversationId}`
+    });
+  }
+
+  await replaceTabSession(db, { tabId, conversationId });
+
+  const panelPath = `app/app.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
+  await chrome.sidePanel.setOptions({ tabId, path: panelPath, enabled: true });
+  await chrome.tabs.update(tabId, { url: destination });
+
+  console.log("[Immersive ChatGPT] Linked website restored:", {
+    tabId, conversationId, websiteKey, destination
+  });
+  return { success: true, destination, conversationId, websiteKey };
+}
+
 /* =========================================
    5. Runtime Message Bridge
 ========================================= */
@@ -723,6 +922,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(sendResponse)
       .catch(error => {
         console.error("[Immersive ChatGPT] Initial state failed:", error);
+        sendResponse({ success: false, error: error.message });
+      });
+    return true;
+  }
+
+  if (message.type === "GET_CHAT_LAUNCHER_STATE") {
+    enqueueMutation(() => getChatLauncherState(tabId))
+      .then(sendResponse)
+      .catch(error => {
+        console.error("[Immersive ChatGPT] Chat launcher state failed:", error);
+        sendResponse({ success: false, error: error.message });
+      });
+    return true;
+  }
+
+  if (message.type === "LINK_CURRENT_CHAT_TO_WEBSITE") {
+    enqueueMutation(() => linkCurrentChatToWebsiteFlow(tabId))
+      .then(sendResponse)
+      .catch(error => {
+        console.error("[Immersive ChatGPT] Link-current-chat action failed:", error);
+        sendResponse({ success: false, error: error.message });
+      });
+    return true;
+  }
+
+  if (message.type === "OPEN_LINKED_WEBSITE") {
+    const websiteKey = typeof message.websiteKey === "string" ? message.websiteKey : "";
+    const conversationId = typeof message.conversationId === "string" ? message.conversationId : "";
+    enqueueMutation(() => openLinkedWebsite(tabId, conversationId, websiteKey))
+      .then(sendResponse)
+      .catch(error => {
+        console.error("[Immersive ChatGPT] Open linked website failed:", error);
         sendResponse({ success: false, error: error.message });
       });
     return true;
@@ -781,7 +1012,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
   enqueueMutation(() => handleTabWebsiteNavigation(
     tabId,
-    changeInfo.url || tab?.url || ""
+    changeInfo.url || tab?.url || "",
+    { isActive: tab?.active === true }
   )).catch(error => {
     console.error("[Immersive ChatGPT] Tab navigation handling failed:", error);
   });
@@ -791,6 +1023,17 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
   enqueueMutation(async () => {
     const db = await getDatabase();
     await updateTabActivity(db, tabId);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    const websiteKey = getTabWebsiteKey(tab);
+    if (!websiteKey) return;
+    const context = await getTabContext(db, tabId);
+    if (!context?.conversationId || context.pendingReplacement) return;
+    await recordWebsitePage(db, {
+      websiteKey,
+      conversationId: context.conversationId,
+      pageUrl: tab.url || tab.pendingUrl || ""
+    });
   }).catch(error => {
     console.error("[Immersive ChatGPT] Tab activation handling failed:", error);
   });
@@ -871,14 +1114,25 @@ chrome.runtime.onInstalled.addListener(details => {
 ========================================= */
 
 const PANEL_OPEN_STATE_KEY = "immersiveChatGPT.panelOpenTabs";
+const PANEL_OPEN_STATE_VERSION = chrome.runtime.getManifest().version;
 const panelOpenTabs = new Map();
 
-// chrome.storage.session survives service-worker suspension but is cleared
-// when the browser session ends. It keeps click-cycle state per Tab.
+// Preserve click-cycle state across ordinary service-worker suspension, but
+// never trust state written by a previous extension build. An old Side Panel
+// document can remain visible after reload while its extension context is dead.
 const panelStateReady = chrome.storage.session.get(PANEL_OPEN_STATE_KEY)
-  .then(stored => {
-    const saved = stored[PANEL_OPEN_STATE_KEY] || {};
-    for (const [rawTabId, isOpen] of Object.entries(saved)) {
+  .then(async stored => {
+    const state = stored[PANEL_OPEN_STATE_KEY];
+    if (!state || state.version !== PANEL_OPEN_STATE_VERSION) {
+      panelOpenTabs.clear();
+      await chrome.storage.session.set({
+        [PANEL_OPEN_STATE_KEY]: { version: PANEL_OPEN_STATE_VERSION, openTabs: {} }
+      });
+      console.log("[Immersive ChatGPT] Stale Side Panel state cleared for build:", PANEL_OPEN_STATE_VERSION);
+      return;
+    }
+
+    for (const [rawTabId, isOpen] of Object.entries(state.openTabs || {})) {
       const tabId = Number(rawTabId);
       if (Number.isInteger(tabId) && isOpen === true) panelOpenTabs.set(tabId, true);
     }
@@ -889,7 +1143,9 @@ const panelStateReady = chrome.storage.session.get(PANEL_OPEN_STATE_KEY)
 
 function persistPanelOpenState() {
   const value = Object.fromEntries(panelOpenTabs.entries());
-  return chrome.storage.session.set({ [PANEL_OPEN_STATE_KEY]: value });
+  return chrome.storage.session.set({
+    [PANEL_OPEN_STATE_KEY]: { version: PANEL_OPEN_STATE_VERSION, openTabs: value }
+  });
 }
 
 function setPanelOpenState(tabId, isOpen) {
@@ -901,37 +1157,90 @@ function setPanelOpenState(tabId, isOpen) {
   });
 }
 
+function isChromeWebStoreUrl(url) {
+  const hostname = url.hostname.toLowerCase();
+
+  // Chrome Web Store pages use HTTPS, but Chrome deliberately blocks
+  // extension content-script injection into its extensions gallery.
+  if (hostname === "chromewebstore.google.com") return true;
+
+  // Legacy Chrome Web Store URL format.
+  if (hostname === "chrome.google.com") {
+    return /^\/webstore(?:\/|$)/i.test(url.pathname);
+  }
+
+  return false;
+}
+
 function isInjectableWebTab(tab) {
   const rawUrl = tab?.url || tab?.pendingUrl || "";
   try {
     const url = new URL(rawUrl);
-    return url.protocol === "http:" || url.protocol === "https:";
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (isChromeWebStoreUrl(url)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isFloatingControlCenterReady(tabId) {
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { type: "PING_FLOATING_UI" });
+    return response?.ready === true;
   } catch {
     return false;
   }
 }
 
 async function ensureFloatingControlCenterInjected(tabId) {
+  // First handshake with an existing page instance. This avoids reinjecting
+  // duplicate event handlers on every toolbar click. A missing response also
+  // detects content scripts invalidated by an extension reload.
+  if (await isFloatingControlCenterReady(tabId)) return true;
+
   // activeTab permission is granted by the toolbar click. Only ordinary web
-  // pages are injectable; Chrome pages and other extensions are not.
+  // pages are injectable; Chrome pages, extension pages, and the Chrome Web
+  // Store gallery are intentionally excluded.
   const tab = await chrome.tabs.get(tabId);
+  const tabUrl = tab?.url || tab?.pendingUrl || "";
   if (!isInjectableWebTab(tab)) {
     console.info("[Immersive ChatGPT] Floating UI injection skipped for a restricted page:", {
       tabId,
-      url: tab?.url || tab?.pendingUrl || ""
+      url: tabUrl
     });
     return false;
   }
 
-  await chrome.scripting.insertCSS({
-    target: { tabId },
-    files: ["floating/floating-control.css"]
-  });
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    files: ["floating/floating-control.js"]
-  });
-  return true;
+  try {
+    await chrome.scripting.insertCSS({
+      target: { tabId },
+      files: ["floating/floating-control.css"]
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["floating/floating-control.js"]
+    });
+
+    if (!(await isFloatingControlCenterReady(tabId))) {
+      throw new Error("Floating Control Center was injected but did not respond to its readiness check.");
+    }
+    console.log("[Immersive ChatGPT] Floating Control Center connected:", { tabId });
+    return true;
+  } catch (error) {
+    // A Tab can navigate between tabs.get() and the injection calls. Handle
+    // Chrome Web Store's specific restriction as an expected skip, not a
+    // Floating Control Center failure. Unexpected errors still propagate.
+    const message = String(error?.message || error || "").toLowerCase();
+    if (message.includes("extensions gallery cannot be scripted")) {
+      console.info("[Immersive ChatGPT] Floating UI injection skipped: Chrome Web Store pages cannot be scripted.", {
+        tabId,
+        url: tabUrl
+      });
+      return false;
+    }
+    throw error;
+  }
 }
 
 async function toggleFloatingControlCenter(tabId) {
@@ -972,7 +1281,28 @@ chrome.action.onClicked.addListener(tab => {
     return;
   }
 
-  const panelPath = `app/app.html?tabId=${encodeURIComponent(tabId)}`;
+  const currentUrl = tab.url || tab.pendingUrl || "";
+  let parsedCurrentUrl = null;
+  try { parsedCurrentUrl = new URL(currentUrl); } catch {}
+  const isChatGPTHost = parsedCurrentUrl?.protocol === "https:" &&
+    parsedCurrentUrl.hostname === "chatgpt.com";
+  const currentConversationId = isChatGPTHost
+    ? getConversationFromTabUrl(currentUrl)
+    : null;
+
+  // ChatGPT's native new-chat home has no conversation URL: show only the
+  // Floating UI and do not create a duplicate ChatGPT Side Panel.
+  if (isChatGPTHost && !currentConversationId) {
+    toggleFloatingControlCenter(tabId).then(() => {
+      console.log("[Immersive ChatGPT] ChatGPT home Floating UI toggled:", { tabId });
+    }).catch(error => {
+      console.error("[Immersive ChatGPT] ChatGPT home Floating UI failed:", error);
+    });
+    return;
+  }
+
+  const panelPage = isChatGPTHost ? "app/launcher.html" : "app/app.html";
+  const panelPath = `${panelPage}?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(PANEL_OPEN_STATE_VERSION)}`;
 
   try {
     const optionsPromise = chrome.sidePanel.setOptions({

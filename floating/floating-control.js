@@ -1,7 +1,7 @@
 (() => {
-  const GLOBAL_KEY = "__IMMERSIVE_CHATGPT_FLOATING_CONTROL_V1__";
-  if (window[GLOBAL_KEY]) return;
-  window[GLOBAL_KEY] = true;
+  // The background script pings this content script before injecting it.
+  // Do not use a permanent window flag here: after an extension reload, an
+  // old flag can survive while its Chrome API context has been invalidated.
 
   const SETTINGS_KEY = "immersiveChatGPT.floatingSettings";
   const CONFIG = Object.freeze({
@@ -15,7 +15,7 @@
     backdropSaturate: 1.15,
     backdropDimOpacity: 0.42,
     // Update this single value to change the future one-time purchase price.
-    oneTimePriceUsd: 45,
+    oneTimePriceUsd: 120,
     promptLimit: 5
   });
 
@@ -31,7 +31,7 @@
   const DEFAULT_SETTINGS = Object.freeze({
     hideChatGPTSidebar: false,
     backgroundBlur: true,
-    darkMode: true,
+    darkMode: false,
     prompts: []
   });
 
@@ -58,7 +58,8 @@
   let copyRequestVersion = 0;
 
   function normalizeSettings(value) {
-    const source = value && typeof value === "object" ? value : {};
+    const hasSavedSettings = Boolean(value && typeof value === "object");
+    const source = hasSavedSettings ? value : {};
     const prompts = Array.isArray(source.prompts)
       ? source.prompts.slice(0, CONFIG.promptLimit).map(item => ({
           id: typeof item?.id === "string" ? item.id : crypto.randomUUID(),
@@ -66,10 +67,18 @@
         })).filter(item => item.text.trim())
       : [];
 
+    // New installs receive DEFAULT_SETTINGS. Existing saved preferences keep
+    // their previous interpretation, including legacy defaults for missing keys.
     return {
-      hideChatGPTSidebar: source.hideChatGPTSidebar === true,
-      backgroundBlur: source.backgroundBlur !== false,
-      darkMode: source.darkMode !== false,
+      hideChatGPTSidebar: hasSavedSettings
+        ? source.hideChatGPTSidebar === true
+        : DEFAULT_SETTINGS.hideChatGPTSidebar,
+      backgroundBlur: hasSavedSettings
+        ? source.backgroundBlur !== false
+        : DEFAULT_SETTINGS.backgroundBlur,
+      darkMode: hasSavedSettings
+        ? source.darkMode !== false
+        : DEFAULT_SETTINGS.darkMode,
       prompts
     };
   }
@@ -89,11 +98,25 @@
     }
   }
 
+  function isInvalidatedExtensionContext(error) {
+    return /extension context invalidated|context invalidated/i.test(
+      String(error?.message || error || "")
+    );
+  }
+
   async function saveSettings() {
     try {
       await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
       return true;
     } catch (error) {
+      // This can happen briefly when Chrome reloads/updates the extension
+      // while the old page content-script instance is still on screen. The
+      // old instance cannot write anymore; the next toolbar activation
+      // reinjects a fresh instance which reloads the last persisted settings.
+      if (isInvalidatedExtensionContext(error)) {
+        console.info("[Immersive ChatGPT] Extension was reloaded. Reopen the control center to reconnect it.");
+        return false;
+      }
       console.error("[Immersive ChatGPT] Floating settings save failed:", error);
       return false;
     }
@@ -490,9 +513,14 @@
     else closeUI();
   }
 
-  chrome.runtime.onMessage.addListener(message => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === "PING_FLOATING_UI") {
+      sendResponse({ ready: true });
+      return false;
+    }
     if (message?.type === "TOGGLE_FLOATING_UI") toggleUI();
     if (message?.type === "CLOSE_FLOATING_UI") closeUI();
+    return false;
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {

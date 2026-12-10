@@ -124,7 +124,7 @@ The manifest already points the toolbar icon and all extension-manager icon size
 - **Dark** switches only the floating control center between the provided iOS-style dark and light palettes.
 - **Prompts** stores up to five local entries. Add and edit forms render inline inside the Prompts card. Selecting a prompt copies its full text; edit and delete controls are icon-only.
 
-Settings are stored locally under `immersiveChatGPT.floatingSettings`. The extension uses `activeTab` plus `scripting` to inject the webpage control center on demand after the user activates the extension; it does not request permanent access to every website.
+Settings are stored locally under `immersiveChatGPT.floatingSettings`. The extension uses `activeTab` plus `scripting` to inject the webpage control center on demand after the user activates the extension; it does not request permanent access to every website. Chrome Web Store pages (`chromewebstore.google.com` and the legacy `chrome.google.com/webstore` path) are intentionally excluded because Chrome prohibits scripting the extensions gallery.
 
 ### Free-trial price display
 
@@ -185,3 +185,20 @@ The overlay is recreated if removed and re-aligned if the ChatGPT sidebar is rep
 ### Extension icon
 
 Replace only `icons/icon.png` with your own 128×128 PNG. The manifest already uses that single file for the toolbar and extension-manager icon sizes. No JSON edits are required.
+
+
+## V0.6.0 — Website Launcher
+
+When the user is on a native ChatGPT conversation URL (`/c/{id}`), the extension Side Panel displays the websites linked to that conversation. The panel title is **Linked to this chat** and shows at most five websites, ordered by their latest active page.
+
+Each website binding can now store:
+- `lastPageUrl`: the concrete page to restore.
+- `lastVisitedAt`: the timestamp used to order linked websites.
+
+These are additive fields in the existing IndexedDB V2 `websiteBindings` store; no destructive migration or new permission is required. Old bindings are initialized from matching live Tabs when possible, otherwise they fall back to the website homepage.
+
+On the ChatGPT new-chat home (`/`), clicking the extension icon displays only Floating UI. On an existing conversation with no linked websites, the Side Panel shows an explicit linking action. After the user chooses it, the current Tab is associated with that GPT; subsequent website navigations in the same Tab establish links, with the latest visited site appearing first.
+
+Selecting a linked website validates the current conversation and binding, attaches the Tab to the selected GPT, restores the saved concrete page in the current Tab, and switches the Side Panel back to the normal ChatGPT conversation view.
+
+No Chrome History API is used. Website page URLs remain in local IndexedDB.

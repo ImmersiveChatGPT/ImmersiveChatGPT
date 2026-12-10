@@ -1,3 +1,23 @@
+# Changelog
+
+## 0.5.2
+- Recover stale Side Panel state after extension updates and version the Side Panel URL to avoid retaining an old panel document.
+- Add a readiness handshake for the floating control center; reinject only when the page helper is unavailable.
+- Remove the brittle permanent content-script window guard so a fresh extension context can reconnect to an already-open page.
+- Treat `Extension context invalidated` during settings persistence as an expected extension-reload condition.
+- Reduce only the floating control center outer corner radius from 24px to 18px.
+- Set the one-time reference price to USD 112.
+
+## 0.5.1
+- Guard against Chrome Web Store pages that cannot be scripted.
+
+## 0.5.1 — Chrome Web Store injection guard
+
+- Explicitly excluded `chromewebstore.google.com` and the legacy `chrome.google.com/webstore` path from floating UI injection, even though both use HTTPS.
+- Added a defensive handler for Chrome's specific “extensions gallery cannot be scripted” restriction in case the active Tab navigates to the Web Store between URL validation and script injection.
+- Restricted-page clicks now skip injection cleanly; unexpected scripting errors continue to surface for diagnosis.
+- No UI styling, session logic, permissions, or ordinary website behavior changed.
+
 ## 0.5.0 — Market preview and trial-price presentation
 
 - Increased background dim opacity from 0.28 to 0.42 to create clearer visual separation between the floating control center and the webpage behind it.
@@ -151,3 +171,12 @@
 - Fixed Floating Control Center DOM rehydration so existing UI markup is reconnected to its references rather than returning early with null elements.
 - Added guards around UI open/close paths to prevent null `classList` errors.
 - No changes to the floating panel's visual design, prompt behavior, IndexedDB schema, or website/Tab/GPT relationship model.
+
+
+## 0.5.3
+- New-install defaults: Background Blur on; Hide ChatGPT Sidebar and Dark Mode off.
+- Existing saved user preferences are preserved.
+- Floating control panel outer corner radius updated to 23px.
+- Floating control panel receives a more dimensional layered shadow in dark and light themes.
+- One-time price display updated to $120.
+- No changes to blur amount, feature behavior, prompt handling, or session data model.

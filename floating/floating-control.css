@@ -51,10 +51,12 @@
   color: var(--ic-primary);
   background: var(--ic-page);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: calc(24px * var(--ic-scale));
+  border-radius: calc(23px * var(--ic-scale));
   box-shadow:
-    0 calc(22px * var(--ic-scale)) calc(66px * var(--ic-scale)) rgba(0, 0, 0, 0.48),
-    0 1px 8px rgba(0, 0, 0, 0.20);
+    0 calc(34px * var(--ic-scale)) calc(92px * var(--ic-scale)) rgba(0, 0, 0, 0.56),
+    0 calc(14px * var(--ic-scale)) calc(34px * var(--ic-scale)) rgba(0, 0, 0, 0.28),
+    0 2px 10px rgba(0, 0, 0, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
   opacity: 0;
   visibility: hidden;
   transform: translateY(calc(-8px * var(--ic-scale))) scale(0.985);
@@ -84,8 +86,10 @@
   --ic-control-knob: #ffffff;
   border-color: rgba(0, 0, 0, 0.10);
   box-shadow:
-    0 calc(22px * var(--ic-scale)) calc(66px * var(--ic-scale)) rgba(0, 0, 0, 0.26),
-    0 1px 8px rgba(0, 0, 0, 0.10);
+    0 calc(34px * var(--ic-scale)) calc(92px * var(--ic-scale)) rgba(0, 0, 0, 0.30),
+    0 calc(14px * var(--ic-scale)) calc(34px * var(--ic-scale)) rgba(0, 0, 0, 0.16),
+    0 2px 10px rgba(0, 0, 0, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.80);
 }
 
 #ic-floating-panel * {
