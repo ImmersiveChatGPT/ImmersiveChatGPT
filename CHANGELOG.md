@@ -1,3 +1,13 @@
+## 0.7.0 — Shared GPT Workspace
+
+- Enforce one GPT conversation per Website across all open Tabs. Tabs on the same Website are synchronized immediately when its binding changes.
+- When a Tab carrying GPT A navigates to a Website currently bound to GPT B, GPT A takes over that Website; all Tabs on that Website switch to GPT A. GPT B remains available through its other Website bindings.
+- Add a persisted global workspace for browser New Tab / blank pages. Participating no-Website Tabs share the same GPT, and a newly created global conversation synchronizes across those Tabs.
+- Treat a global new-chat transition as a shared pending replacement; closing its initiating Tab restores the previous global GPT when it still exists.
+- Upgrade IndexedDB to V3 with a dedicated `workspaceState` store; existing V2 Website bindings and session records are preserved. Existing Tab contexts are reconciled into the new same-Website rule on update/startup.
+- Keep ChatGPT native conversation pages on Floating UI only when they have no linked Websites. The Website Launcher Side Panel is enabled only for conversations with at least one linked Website.
+- Change only the FREE TRIAL pricing sentence to the confirmed $120 one-time lifetime-use wording. No floating UI layout, styling, animation, or settings behavior changed.
+
 # Changelog
 
 ## 0.5.2

@@ -2,58 +2,64 @@
 
 Chrome Manifest V3 extension using Chrome's native Side Panel and the official ChatGPT website.
 
-## V2 relationship model
+## V3 relationship model
 
-- `websiteBindings` is the only source of truth for Website → Conversation relationships.
-- Each normalized Website key is the primary key, so a Website has at most one active Conversation.
-- `websiteBindings.byConversationId` is non-unique, so one Conversation can be associated with multiple Websites.
-- `tabContexts` independently stores the Conversation currently displayed by each Chrome Tab.
-- `chatSessions.ownerTabId` identifies the current Owner. Owner / Viewer is independent of Website mappings.
-- `creationClaims` coordinates the first valid URL during initial creation and explicit New Chat replacement.
+- `websiteBindings` is the source of truth for Website → Conversation relationships.
+- Each Website has at most one active GPT Conversation.
+- One GPT Conversation may be associated with multiple Websites.
+- Every Tab displaying the same Website is synchronized to that Website's current GPT.
+- When a Tab carrying GPT A navigates to a Website currently linked to GPT B, GPT A takes over the destination Website. Other Tabs on that Website switch to GPT A; GPT B keeps its other Website links.
+- `tabContexts` stores each Tab's current Conversation and current Website context. Owner / Viewer remains independent of Website mappings.
+- `workspaceState` stores one global GPT for participating Chrome New Tab / blank-page Tabs without a Website.
+- Creating a new global conversation updates participating no-Website Tabs. A pending global replacement can restore the previous GPT if its initiating Tab closes before a new URL is captured.
+- `creationClaims` coordinates pending Website replacement and first-valid-URL arbitration.
 
 ## Product rules
 
 1. Website keys are normalized hostnames: lowercase and remove only a leading `www.`. Other subdomains remain distinct (`mail.google.com`, `drive.google.com`, and `docs.google.com` are separate).
-2. One Website can point to only one active GPT Conversation.
-3. One GPT Conversation can be pointed to by multiple Websites.
-4. An already-attached Tab keeps its current GPT when its Side Panel is reopened, even if the Website's latest mapping now points to another GPT. Reopening a panel must not rewrite Website mappings.
-5. When a Tab that is already using a GPT actually navigates to a different HTTP(S) Website, that GPT is added as the destination Website's current mapping. Other Website mappings for the same GPT are retained. Owner / Viewer identity does not change.
-6. Navigating to Chrome's new-tab page or another non-HTTP(S) page does not remove existing Website mappings. A GPT created while no Website is open remains pending and is bound when that same Tab later enters a Website.
-7. A Tab with no GPT relationship uses the Website's latest mapping. If no mapping exists, it opens ChatGPT's native new-chat home page.
-8. When ChatGPT moves from `/c/{id}` to `/`, only the current Tab's current Website mapping is immediately released. Other Websites pointing to the old GPT remain bound. The current Tab enters `pendingReplacement`.
-9. The first valid GPT URL committed for a Website during a pending replacement wins. Other pending Tabs adopt that URL; already-attached Tabs using a different GPT remain on their existing conversation.
-10. If an Owner Tab closes while Viewers remain, the most recently active Viewer becomes Owner. If no Tabs remain but Websites still point to the GPT, the local session record remains and its Owner becomes `null`.
-11. Replacing one Website's mapping does not delete a GPT session that is still referenced by another Website or an open Tab.
+2. A Website can point to only one active GPT Conversation; one GPT Conversation can be pointed to by multiple Websites.
+3. The Website's current mapping is authoritative for all Tabs already displaying that Website.
+4. When a Tab carrying a GPT navigates to a different Website, its current GPT becomes that Website's latest mapping, replacing the previous mapping if necessary. All Tabs on the destination Website immediately switch to that GPT.
+5. Replacing a Website mapping does not delete the displaced GPT if other Website bindings, Tabs, or the global workspace still reference it.
+6. Chrome New Tab / blank-page Tabs that participate in the Side Panel share one global GPT. A newly captured `/c/{id}` URL becomes the global GPT for those Tabs.
+7. A global new-chat transition is pending until ChatGPT produces a real `/c/{id}` URL. If the initiating Tab closes before that URL appears, the previous global GPT is restored when available.
+8. Navigating from a global New Tab / blank page into a Website carries the Tab's current GPT into that Website and can replace its existing mapping.
+9. Navigating from a Website to Chrome's New Tab page preserves the Website binding and makes that Tab's current GPT the global workspace GPT.
+10. On a ChatGPT native conversation page with linked Websites, the Side Panel shows the Website Launcher. With no linked Websites, the extension opens only the Floating Control Center.
+11. If an Owner Tab closes while Viewers remain, the most recently active Viewer becomes Owner. If no Tabs remain but Websites or the global workspace still point to the GPT, the local session record remains.
 12. Extension cleanup only removes local IndexedDB records and mappings. It never deletes conversations from the user's ChatGPT account.
 
 ## Data stores
 
 - `chatSessions`: Conversation URL, ID, Owner, status and timestamps. It does not store a singular `websiteKey`.
 - `websiteBindings`: `websiteKey` primary key and `conversationId` non-unique index.
-- `tabContexts`: `tabId` primary key and `conversationId` non-unique index.
+- `tabContexts`: `tabId` primary key, `conversationId`, `websiteKey`, pending replacement state and activity timestamp.
 - `creationClaims`: per-Website pending / winner arbitration records.
+- `workspaceState`: one `global` record with `status`, `conversationId`, and pending replacement metadata.
 
 ## Database upgrade
 
-IndexedDB schema version 2 migrates the V1 `chatSessions.websiteKey` field into `websiteBindings`, adds the non-unique `websiteBindings.byConversationId` index, and removes the obsolete singular session index. Existing website bindings are preserved when a migration conflict occurs. The old `chrome.storage.local.siteChatMappings` key is retained; the one-time migration copies its entries without imposing a one-Website-per-GPT restriction.
+IndexedDB schema version 3 preserves the V2 Website binding model and adds `workspaceState` for the shared global GPT workspace. V1 `chatSessions.websiteKey` data is migrated into `websiteBindings`, and existing V2 Website mappings are preserved. Existing website bindings are preserved when a migration conflict occurs. The old `chrome.storage.local.siteChatMappings` key is retained; the one-time migration copies its entries without imposing a one-Website-per-GPT restriction.
 
 ## Manual acceptance tests
 
-1. **V1 regression:** Confirm the Service Worker starts, the native Side Panel opens, ChatGPT loads, and the remembered theme still prevents a white flash.
-2. **Pending GPT:** Open a Chrome new tab, open the Side Panel, send a message to create GPT A, then navigate that same browser Tab to LinkedIn. Expect LinkedIn → GPT A without creating another conversation.
-3. **Multi-Website / one GPT:** With a Tab using GPT A, navigate LinkedIn → YouTube. Expect both LinkedIn → GPT A and YouTube → GPT A to remain.
-4. **Replace one Website only:** With LinkedIn → GPT A and YouTube → GPT A, create GPT B from LinkedIn. Expect LinkedIn → GPT B while YouTube → GPT A remains.
-5. **Old Tab preservation:** Keep another Tab attached to GPT A, then create GPT B for LinkedIn. The old Tab must continue displaying GPT A. Reopening its Side Panel must not restore LinkedIn → GPT A.
-6. **New Tab resolution:** Open a fresh LinkedIn Tab after the replacement. It must display GPT B.
-7. **Owner handoff:** Close GPT A's Owner Tab while a Viewer remains. The most recently active Viewer becomes Owner.
-8. **Session retention:** Close all Tabs using GPT A while YouTube → GPT A still exists. The local GPT A session record must remain. Remove the final Website binding and confirm the unreferenced local session can be cleaned up.
-9. **Concurrent creation:** Open two unassigned Tabs on the same Website and create conversations close together. The first committed valid URL wins; the other unassigned / pending Tab adopts it. Existing Tabs already using a different GPT stay on their current GPT.
+1. **Website-wide synchronization:** Open LinkedIn in two Tabs. Create GPT A in one Tab and confirm both Side Panels display GPT A.
+2. **Same-Website replacement:** Create GPT B from either LinkedIn Tab. Confirm the LinkedIn mapping changes to GPT B and both Tabs switch to GPT B without manual refresh.
+3. **Many Websites / one GPT:** With a Tab using GPT A, navigate LinkedIn → YouTube. Confirm both Websites point to GPT A.
+4. **Destination Website takeover:** Keep YouTube → GPT A and LinkedIn → GPT B. Navigate a Tab carrying GPT A from YouTube to LinkedIn. Confirm LinkedIn is replaced with GPT A, all LinkedIn Tabs switch to GPT A, YouTube remains linked to GPT A, and GPT B's other Website bindings remain intact.
+5. **Global workspace:** Open two Chrome New Tab pages and activate the Side Panel in both. Confirm they display the same GPT. Create a new chat in one; confirm both switch to its real `/c/{id}` URL.
+6. **Global pending rollback:** Start New Chat in the global workspace, then close the initiating Tab before a new Conversation URL appears. Confirm the previous global GPT is restored in remaining participating New Tab pages when its session still exists.
+7. **Global-to-Website navigation:** With GPT A in a New Tab Side Panel, navigate that same browser Tab to a Website already linked to GPT B. Confirm GPT A replaces the destination Website mapping and every Tab on that Website switches to GPT A.
+8. **Website-to-global navigation:** Navigate a Tab carrying GPT A to Chrome's New Tab page. Confirm the Website binding remains and GPT A becomes the global workspace GPT for participating blank Tabs.
+9. **ChatGPT native page:** On a native `/c/{id}` page with no linked Websites, activate the extension and confirm only Floating UI appears. With linked Websites, confirm the Website Launcher opens and shows up to five Websites.
+10. **Owner handoff and retention:** Close an Owner Tab while a Viewer remains; the most recently active Viewer becomes Owner. Confirm sessions remain while referenced by Websites or the global workspace.
+11. **Migration:** Upgrade from V0.6.0 with several Tabs on the same Website. Confirm existing Website mappings are retained and all Tabs converge to the Website's current GPT.
 
 ## Validation status
 
-- JavaScript syntax, JSON, and module export/import checks are run before packaging.
-- IndexedDB transaction behavior and relationship transitions in this 0.3.1 patch have not been runtime-verified in Chrome in the current build environment.
-- Final end-to-end checks must be run in the user's Chrome 158 environment, especially the ChatGPT SPA route transition, Service Worker restart recovery, and real multi-Tab timing.
+- JavaScript syntax, manifest JSON, relative module imports, and retained visual assets are checked before packaging.
+- IndexedDB transactions and real Chrome Side Panel / multi-Tab behavior still require end-to-end verification in Chrome. The current build environment could not complete a headless Chromium IndexedDB run.
+- Before publishing, run the V0.7.0 acceptance plan, especially V2→V3 database upgrade, same-Website takeover, global pending rollback, ChatGPT launcher availability, and Service Worker restart recovery.
 
 
 ## Pending Replacement lifecycle (0.3.1)
@@ -101,7 +107,7 @@ Edit the `CONFIG` object near the top of `floating/floating-control.js`:
 - `backdropBlurPx`: frosted blur strength in pixels.
 - `backdropSaturate`: saturation applied to the blurred page.
 - `backdropDimOpacity`: background dim opacity (V0.5.0 default: `0.42`).
-- `oneTimePriceUsd`: the one-time USD price displayed in the free-trial note (V0.5.0 default: `45`). Change only this number to update the displayed price.
+- `oneTimePriceUsd`: the one-time USD price displayed in the free-trial note (current default: `120`). Change only this number to update the displayed price.
 - `minPanelWidth` / `maxPanelWidth`: safety limits for narrow and very tall windows.
 
 All internal typography, controls, spacing, and prompt rows scale using the panel-width-derived `--ic-scale` value.
@@ -128,7 +134,7 @@ Settings are stored locally under `immersiveChatGPT.floatingSettings`. The exten
 
 ### Free-trial price display
 
-The floating panel displays a quiet `FREE TRIAL` note beneath the existing controls. Its one-time USD price is controlled by `CONFIG.oneTimePriceUsd` near the top of `floating/floating-control.js`; change `45` to the desired whole-dollar amount. This is display copy only: it does not implement a trial timer, payment processing, license validation, or access restriction.
+The floating panel displays a quiet `FREE TRIAL` note beneath the existing controls. Its one-time USD price is controlled by `CONFIG.oneTimePriceUsd` near the top of `floating/floating-control.js`; change `120` to the desired whole-dollar amount. This is display copy only: it does not implement a trial timer, payment processing, license validation, or access restriction.
 
 
 ## 0.4.3 visual refinements
@@ -202,3 +208,24 @@ On the ChatGPT new-chat home (`/`), clicking the extension icon displays only Fl
 Selecting a linked website validates the current conversation and binding, attaches the Tab to the selected GPT, restores the saved concrete page in the current Tab, and switches the Side Panel back to the normal ChatGPT conversation view.
 
 No Chrome History API is used. Website page URLs remain in local IndexedDB.
+
+
+## V0.7.0 — Shared GPT Workspace
+
+### Relationship rules
+- Each Website has one current GPT conversation, shared by every open Tab displaying that Website.
+- One GPT conversation may be linked to multiple Websites.
+- If a Tab carrying GPT A navigates to a Website linked to GPT B, GPT A takes over the destination Website and all Tabs on that Website switch to GPT A. GPT B keeps its other Website links.
+- Chrome New Tab / blank pages share a persisted global GPT workspace. When a new conversation is created there, participating no-Website Tabs switch to the new real conversation URL.
+- If a global new-chat replacement is abandoned by closing its initiating Tab before a new conversation URL is captured, the previous global GPT is restored when available.
+
+### ChatGPT native page
+- On `chatgpt.com/` or an unlinked native conversation, the extension opens only the Floating Control Center.
+- On a native conversation with linked Websites, the Side Panel opens the existing Website Launcher.
+
+### Data migration
+- IndexedDB schema is now V3. A new `workspaceState` object store persists the global workspace pointer independently from Website bindings. Existing V2 Website mappings are retained. Existing Tab contexts are reconciled during extension update or browser startup so each Website converges to one GPT.
+
+### Pricing copy
+- The FREE TRIAL sentence now reads: “After the trial, pay $120 as a one-time fee to unlock permanent use, ongoing maintenance, and future updates.”
+- The displayed price remains controlled by `CONFIG.oneTimePriceUsd` in `floating/floating-control.js`.

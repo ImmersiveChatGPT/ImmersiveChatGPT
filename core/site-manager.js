@@ -127,39 +127,49 @@ export async function getChatSessionByWebsite(db, websiteKey) {
 export function deleteSessionIfUnreferenced(db, conversationId) {
   if (!conversationId) return Promise.resolve(false);
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(["chatSessions", "websiteBindings", "tabContexts"], "readwrite");
+    const tx = db.transaction(["chatSessions", "websiteBindings", "tabContexts", "workspaceState"], "readwrite");
     const sessions = tx.objectStore("chatSessions");
     const bindings = tx.objectStore("websiteBindings");
     const contexts = tx.objectStore("tabContexts");
+    const workspace = tx.objectStore("workspaceState");
     let referenced = true;
-    let reads = 2;
+    let reads = 3;
     let failure = null;
     const finish = () => {
       reads -= 1;
       if (reads !== 0) return;
-      referenced = (bindingRows || []).length > 0 || (tabRows || []).length > 0;
+      referenced = (bindingRows || []).length > 0 ||
+        (tabRows || []).length > 0 ||
+        workspaceState?.conversationId === conversationId ||
+        (workspaceState?.status === "pending" && workspaceState?.previousConversationId === conversationId);
       if (!referenced) sessions.delete(conversationId);
     };
     let bindingRows = null;
     let tabRows = null;
+    let workspaceState = null;
     const bindingRequest = bindings.index("byConversationId").getAll(conversationId);
     bindingRequest.onsuccess = () => { bindingRows = bindingRequest.result || []; finish(); };
     bindingRequest.onerror = () => { failure = bindingRequest.error; tx.abort(); };
     const tabRequest = contexts.index("byConversationId").getAll(conversationId);
     tabRequest.onsuccess = () => { tabRows = tabRequest.result || []; finish(); };
     tabRequest.onerror = () => { failure = tabRequest.error; tx.abort(); };
+    const workspaceRequest = workspace.get("global");
+    workspaceRequest.onsuccess = () => { workspaceState = workspaceRequest.result || null; finish(); };
+    workspaceRequest.onerror = () => { failure = workspaceRequest.error; tx.abort(); };
     tx.oncomplete = () => resolve(!referenced);
     tx.onabort = () => reject(failure || tx.error || new Error("Orphan session cleanup aborted."));
   });
 }
 
-function settleDisplacedSession({ sessions, bindings, contexts, displacedSession, websiteKey, tabs, boundSites }) {
+function settleDisplacedSession({ sessions, bindings, contexts, displacedSession, websiteKey, tabs, boundSites, workspaceState }) {
   if (!displacedSession) return;
   const otherBindings = (boundSites || []).filter(item => item.websiteKey !== websiteKey);
   const activeTabs = tabs || [];
+  const isGlobalWorkspace = workspaceState?.conversationId === displacedSession.conversationId ||
+    (workspaceState?.status === "pending" && workspaceState?.previousConversationId === displacedSession.conversationId);
   const now = Date.now();
 
-  if (otherBindings.length === 0 && activeTabs.length === 0) {
+  if (otherBindings.length === 0 && activeTabs.length === 0 && !isGlobalWorkspace) {
     sessions.delete(displacedSession.conversationId);
     return;
   }
@@ -227,13 +237,14 @@ export function commitWebsiteBinding(db, {
 
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims"],
+      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims", "workspaceState"],
       "readwrite"
     );
     const sessions = tx.objectStore("chatSessions");
     const bindings = tx.objectStore("websiteBindings");
     const contexts = tx.objectStore("tabContexts");
     const claims = tx.objectStore("creationClaims");
+    const workspace = tx.objectStore("workspaceState");
 
     let session = null;
     let binding = null;
@@ -325,7 +336,8 @@ export function commitWebsiteBinding(db, {
             displacedSession,
             websiteKey,
             tabs: displacedTabs,
-            boundSites: displacedBindings
+            boundSites: displacedBindings,
+            workspaceState: displacedWorkspaceState
           });
         }
 
@@ -395,7 +407,8 @@ export function commitWebsiteBinding(db, {
       let displacedSession = null;
       let displacedBindings = null;
       let displacedTabs = null;
-      let reads = 3;
+      let displacedWorkspaceState = null;
+      let reads = 4;
       const maybeFinish = () => {
         reads -= 1;
         if (reads === 0) finishCommit(displacedSession, displacedBindings, displacedTabs);
@@ -421,6 +434,13 @@ export function commitWebsiteBinding(db, {
         maybeFinish();
       };
       displacedTabsRequest.onerror = () => { failure = displacedTabsRequest.error; tx.abort(); };
+
+      const displacedWorkspaceRequest = workspace.get("global");
+      displacedWorkspaceRequest.onsuccess = () => {
+        displacedWorkspaceState = displacedWorkspaceRequest.result || null;
+        maybeFinish();
+      };
+      displacedWorkspaceRequest.onerror = () => { failure = displacedWorkspaceRequest.error; tx.abort(); };
     };
 
     const sessionRequest = sessions.get(conversationId);

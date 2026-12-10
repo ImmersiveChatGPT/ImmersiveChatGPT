@@ -28,13 +28,19 @@ import {
 import {
   getTabContext,
   getAllTabContexts,
-  attachTabToSession,
   replaceTabSession,
   updateTabActivity,
+  updateTabWebsiteKey,
   beginSessionReplacement,
   updatePendingReplacementWebsite,
   removeTabAndHandoff
 } from "./core/tab-manager.js";
+
+import {
+  getGlobalWorkspaceState,
+  setGlobalWorkspaceConversation,
+  clearGlobalWorkspace
+} from "./core/workspace-manager.js";
 
 
 /* =========================================
@@ -222,6 +228,133 @@ function getTabWebsiteKey(tab) {
   return getWebsiteKey(tab?.url || tab?.pendingUrl || "");
 }
 
+function isGlobalWorkspaceTab(tab) {
+  const rawUrl = tab?.url || tab?.pendingUrl || "";
+  if (!rawUrl) return true;
+  return /^(?:chrome:\/\/newtab(?:\/|$)|chrome:\/\/new-tab-page(?:\/|$)|chrome-search:\/\/local-ntp(?:\/|$)|about:blank(?:$|[?#]))/i.test(rawUrl);
+}
+
+function isChatGPTMainTab(tab) {
+  try {
+    const url = new URL(tab?.url || tab?.pendingUrl || "");
+    return url.protocol === "https:" && url.hostname === "chatgpt.com";
+  } catch {
+    return false;
+  }
+}
+
+async function notifyTabSessionResolved(tabId, conversationId, websiteKey) {
+  const session = await getSession(await getDatabase(), conversationId);
+  if (!session) return;
+  chrome.runtime.sendMessage({
+    type: "TAB_SESSION_RESOLVED",
+    tabId,
+    websiteKey: websiteKey || null,
+    conversationId,
+    chatUrl: session.chatUrl,
+    role: getRole(session, tabId)
+  }).catch(() => {});
+}
+
+async function syncWebsiteTabsToConversation(websiteKey, conversationId) {
+  if (!websiteKey || !conversationId) return;
+  const db = await getDatabase();
+  const tabs = await chrome.tabs.query({});
+  let syncedCount = 0;
+
+  for (const tab of tabs || []) {
+    if (!Number.isInteger(tab.id) || getTabWebsiteKey(tab) !== websiteKey) continue;
+    await replaceTabSession(db, { tabId: tab.id, conversationId, websiteKey });
+    await updateTabActivity(db, tab.id);
+    await notifyTabSessionResolved(tab.id, conversationId, websiteKey);
+    syncedCount += 1;
+  }
+
+  console.log("[Immersive ChatGPT] Website Tabs synchronized:", {
+    websiteKey, conversationId, syncedCount
+  });
+}
+
+async function notifyGlobalWorkspacePending(previousConversationId) {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs || []) {
+    if (!Number.isInteger(tab.id) || !isGlobalWorkspaceTab(tab) || isChatGPTMainTab(tab)) continue;
+    chrome.runtime.sendMessage({
+      type: "GLOBAL_WORKSPACE_PENDING",
+      tabId: tab.id,
+      previousConversationId: previousConversationId || null
+    }).catch(() => {});
+  }
+}
+
+async function syncGlobalWorkspaceToTabs(conversationId) {
+  if (!conversationId) return;
+  await panelStateReady.catch(() => {});
+  const db = await getDatabase();
+  const [tabs, contexts] = await Promise.all([
+    chrome.tabs.query({}),
+    getAllTabContexts(db)
+  ]);
+  const contextsByTab = new Map((contexts || []).map(item => [item.tabId, item]));
+  let syncedCount = 0;
+
+  for (const tab of tabs || []) {
+    if (!Number.isInteger(tab.id) || !isGlobalWorkspaceTab(tab) || isChatGPTMainTab(tab)) continue;
+    const context = contextsByTab.get(tab.id);
+    // Synchronize Tabs that already participate in the global workspace or
+    // currently have the native Side Panel open. Unused blank Tabs stay lazy.
+    if (!context && panelOpenTabs.get(tab.id) !== true) continue;
+    await replaceTabSession(db, { tabId: tab.id, conversationId, websiteKey: null });
+    await updateTabActivity(db, tab.id);
+    await notifyTabSessionResolved(tab.id, conversationId, null);
+    syncedCount += 1;
+  }
+
+  console.log("[Immersive ChatGPT] Global workspace Tabs synchronized:", {
+    conversationId, syncedCount
+  });
+}
+
+async function restoreGlobalWorkspaceIfPending(tabId) {
+  const db = await getDatabase();
+  const state = await getGlobalWorkspaceState(db);
+  if (state.status !== "pending" || state.sourceTabId !== tabId) return null;
+
+  const previousConversationId = state.previousConversationId || null;
+  const previousSession = previousConversationId
+    ? await getSession(db, previousConversationId)
+    : null;
+
+  if (previousSession) {
+    await setGlobalWorkspaceConversation(db, {
+      conversationId: previousSession.conversationId,
+      sourceTabId: null
+    });
+    await syncGlobalWorkspaceToTabs(previousSession.conversationId);
+    console.log("[Immersive ChatGPT] Global workspace restored after pending Tab changed context:", {
+      tabId, conversationId: previousSession.conversationId
+    });
+    return previousSession.conversationId;
+  }
+
+  await clearGlobalWorkspace(db);
+  return null;
+}
+
+async function refreshChatGPTLauncherAvailability(conversationId) {
+  if (!conversationId) return;
+  const bindings = await getWebsiteBindingsByConversation(await getDatabase(), conversationId);
+  const enabled = bindings.length > 0;
+  const tabs = await chrome.tabs.query({});
+
+  for (const tab of tabs || []) {
+    if (!Number.isInteger(tab.id) || getConversationFromTabUrl(tab.url || tab.pendingUrl || "") !== conversationId) continue;
+    const launcherPath = `app/launcher.html?tabId=${encodeURIComponent(tab.id)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
+    await chrome.sidePanel.setOptions({ tabId: tab.id, path: launcherPath, enabled }).catch(() => {});
+  }
+  return enabled;
+}
+
 function getRole(session, tabId) {
   return session?.ownerTabId === tabId ? "owner" : "viewer";
 }
@@ -279,69 +412,134 @@ async function getInitialChatState(tabId) {
   const websiteKey = getTabWebsiteKey(tab);
   let context = await getTabContext(db, tabId);
 
-  // A pending replacement belongs to this Tab. Do not resurrect the old
-  // conversation merely because the website had another previous mapping.
   if (context?.pendingReplacement) {
+    if (websiteKey) await restoreGlobalWorkspaceIfPending(tabId);
     await updatePendingReplacementWebsite(db, tabId, websiteKey);
     return {
-      success: true,
-      tabId,
-      websiteKey,
-      conversationId: null,
-      chatUrl: DEFAULT_CHATGPT_URL,
-      status: "pending-replacement",
-      role: null,
-      pendingReplacement: true
+      success: true, tabId, websiteKey, conversationId: null,
+      chatUrl: DEFAULT_CHATGPT_URL, status: "pending-replacement",
+      role: null, pendingReplacement: true
     };
   }
 
-  // An already-open Tab keeps its own GPT, even if the Website now points
-  // to a different conversation. Merely reopening its panel must not rewrite
-  // the Website -> Conversation mapping.
-  if (context?.conversationId) {
-    const session = await getSession(db, context.conversationId);
+  if (websiteKey) {
+    const session = context?.conversationId
+      ? await getSession(db, context.conversationId)
+      : null;
+    const movedFromAnotherWebsite = Boolean(
+      session && (context.websiteKey || null) !== websiteKey
+    );
+
+    // A GPT already travelling with this Tab wins when the Tab enters a new
+    // Website. This is the user's explicit, latest navigation intent.
+    if (session && movedFromAnotherWebsite) {
+      const bindingResult = await bindConversationToWebsite(
+        db, session.conversationId, websiteKey, tab.url || tab.pendingUrl || null
+      );
+      if (!bindingResult.success && bindingResult.conflict) {
+        console.warn("[Immersive ChatGPT] Navigation binding conflict:", bindingResult);
+      }
+      await replaceTabSession(db, { tabId, conversationId: session.conversationId, websiteKey });
+      await syncWebsiteTabsToConversation(websiteKey, session.conversationId);
+      await updateTabActivity(db, tabId);
+      return makeSessionResponse(await getSession(db, session.conversationId), tabId, websiteKey);
+    }
+
+    // Once a Tab is already on this Website, the Website binding is the
+    // authoritative shared state for every Tab displaying that Website.
+    const binding = await getWebsiteBinding(db, websiteKey);
+    if (binding) {
+      const websiteSession = await getSession(db, binding.conversationId);
+      if (websiteSession) {
+        await replaceTabSession(db, { tabId, conversationId: websiteSession.conversationId, websiteKey });
+        await updateTabActivity(db, tabId);
+        await syncWebsiteTabsToConversation(websiteKey, websiteSession.conversationId);
+        return makeSessionResponse(websiteSession, tabId, websiteKey);
+      }
+    }
+
     if (session) {
+      const pendingClaim = await getCreationClaim(db, websiteKey);
+      if (pendingClaim?.type === "pending-replacement") {
+        // Existing Tabs may keep displaying the old GPT while the explicit
+        // replacement is being composed, but must not resurrect the released
+        // Website mapping before the new real URL is captured.
+        await updateTabWebsiteKey(db, tabId, websiteKey);
+        await updateTabActivity(db, tabId);
+        return makeSessionResponse(session, tabId, websiteKey);
+      }
+      await bindConversationToWebsite(db, session.conversationId, websiteKey, tab.url || tab.pendingUrl || null);
+      await replaceTabSession(db, { tabId, conversationId: session.conversationId, websiteKey });
+      await syncWebsiteTabsToConversation(websiteKey, session.conversationId);
       await updateTabActivity(db, tabId);
       return makeSessionResponse(session, tabId, websiteKey);
     }
-    await removeTabAndHandoff(db, tabId);
-    context = null;
-  }
 
-  // A website with an active replacement claim waits for the first valid
-  // URL to be committed. Keep the native ChatGPT home visible; do not revive
-  // the mapping that the explicit New Chat operation is replacing.
-  if (websiteKey) {
+    if (context?.conversationId) {
+      await removeTabAndHandoff(db, tabId);
+      context = null;
+    }
+
     const websiteClaim = await getCreationClaim(db, websiteKey);
     if (websiteClaim?.type === "pending-replacement") {
       return {
-        success: true,
-        tabId,
-        websiteKey,
-        conversationId: null,
-        chatUrl: DEFAULT_CHATGPT_URL,
-        status: "pending-replacement",
-        role: null,
-        pendingReplacement: true
+        success: true, tabId, websiteKey, conversationId: null,
+        chatUrl: DEFAULT_CHATGPT_URL, status: "pending-replacement",
+        role: null, pendingReplacement: true
       };
     }
 
-    const websiteSession = await getChatSessionByWebsite(db, websiteKey);
-    if (websiteSession) {
-      await attachTabToSession(db, {
-        tabId,
-        conversationId: websiteSession.conversationId
-      });
-      await updateTabActivity(db, tabId);
-      return makeSessionResponse(
-        await getSession(db, websiteSession.conversationId),
-        tabId,
-        websiteKey
-      );
-    }
+    return makeSessionResponse(null, tabId, websiteKey);
   }
 
-  return makeSessionResponse(null, tabId, websiteKey);
+  // Chrome's New Tab / blank page uses one shared GPT workspace. ChatGPT's
+  // own main page and other restricted browser pages are deliberately separate.
+  if (isGlobalWorkspaceTab(tab) && !isChatGPTMainTab(tab)) {
+    const workspace = await getGlobalWorkspaceState(db);
+    if (workspace.status === "pending") {
+      return {
+        success: true, tabId, websiteKey: null, conversationId: null,
+        chatUrl: DEFAULT_CHATGPT_URL, status: "pending-replacement",
+        role: null, pendingReplacement: true, globalWorkspace: true
+      };
+    }
+
+    if (workspace.conversationId) {
+      const globalSession = await getSession(db, workspace.conversationId);
+      if (globalSession) {
+        await replaceTabSession(db, { tabId, conversationId: globalSession.conversationId, websiteKey: null });
+        await updateTabActivity(db, tabId);
+        return {
+          ...makeSessionResponse(globalSession, tabId, null),
+          globalWorkspace: true
+        };
+      }
+      await clearGlobalWorkspace(db);
+    }
+
+    // Upgrade path: an existing V0.6.0 Tab relationship on a blank page
+    // becomes the initial global workspace when no global pointer exists.
+    if (context?.conversationId) {
+      const legacySession = await getSession(db, context.conversationId);
+      if (legacySession) {
+        await setGlobalWorkspaceConversation(db, {
+          conversationId: legacySession.conversationId,
+          sourceTabId: tabId
+        });
+        await replaceTabSession(db, { tabId, conversationId: legacySession.conversationId, websiteKey: null });
+        await syncGlobalWorkspaceToTabs(legacySession.conversationId);
+        return {
+          ...makeSessionResponse(legacySession, tabId, null),
+          globalWorkspace: true
+        };
+      }
+      await removeTabAndHandoff(db, tabId);
+    }
+
+    return { ...makeSessionResponse(null, tabId, null), globalWorkspace: true };
+  }
+
+  return makeSessionResponse(null, tabId, null);
 }
 
 /* =========================================
@@ -366,9 +564,6 @@ async function captureChatGPTUrl(tabId, rawChatUrl) {
   const websiteKey = getTabWebsiteKey(tab);
   let currentContext = await getTabContext(db, tabId);
 
-  // The actual browser Tab URL is authoritative when a pending replacement
-  // finally produces a real GPT URL. This also clears a stale Website target
-  // if the Tab has moved to a browser-internal page in the meantime.
   if (
     currentContext?.pendingReplacement &&
     (currentContext.replacementWebsiteKey || null) !== websiteKey
@@ -377,11 +572,16 @@ async function captureChatGPTUrl(tabId, rawChatUrl) {
     currentContext = await getTabContext(db, tabId);
   }
 
-  // Duplicate route reports are idempotent. Do not use them to rebind a
-  // website: an old open Tab must not reclaim a mapping from a newer GPT.
   if (currentContext?.conversationId === conversationId) {
     const sameSession = await getSession(db, conversationId);
     if (sameSession) {
+      if (websiteKey) {
+        await updateTabWebsiteKey(db, tabId, websiteKey);
+        await syncWebsiteTabsToConversation(websiteKey, conversationId);
+      } else if (isGlobalWorkspaceTab(tab)) {
+        await setGlobalWorkspaceConversation(db, { conversationId, sourceTabId: tabId });
+        await syncGlobalWorkspaceToTabs(conversationId);
+      }
       await updateTabActivity(db, tabId);
       return makeSessionResponse(sameSession, tabId, websiteKey);
     }
@@ -391,116 +591,106 @@ async function captureChatGPTUrl(tabId, rawChatUrl) {
     ? await getSession(db, currentContext.conversationId)
     : null;
   const isPendingReplacement = currentContext?.pendingReplacement === true;
-  const websiteClaim = websiteKey ? await getCreationClaim(db, websiteKey) : null;
-  const hasPendingReplacementClaim = websiteClaim?.type === "pending-replacement";
+  const movedFromAnotherWebsite = Boolean(
+    currentSession && (currentContext.websiteKey || null) !== websiteKey
+  );
   const isSwitchingConversationInExistingTab = Boolean(
     currentSession && currentContext.conversationId !== conversationId
   );
-  // A pending Tab context can live indefinitely, but its Website-level
-  // arbitration lease is finite. If that lease has expired and another GPT
-  // has since won this Website, a late URL must adopt the current winner
-  // rather than overwrite it. A fresh active pending claim still permits the
-  // first valid URL to replace the Website mapping.
-  const allowWebsiteReplacement =
-    isSwitchingConversationInExistingTab || hasPendingReplacementClaim;
-
-  // A first-created URL for an unassigned Tab must respect an existing mapping,
-  // unless an explicit replacement claim is active for this website.
-  if (websiteKey && !allowWebsiteReplacement && !currentContext) {
-    const existingWebsiteSession = await getChatSessionByWebsite(db, websiteKey);
-    if (existingWebsiteSession && existingWebsiteSession.conversationId !== conversationId) {
-      await updateOrAttachWinner(db, tabId, existingWebsiteSession, websiteKey);
-      return {
-        ...makeSessionResponse(existingWebsiteSession, tabId, websiteKey),
-        redirectedToWinner: true
-      };
-    }
-  }
-
-  const registration = await registerChatSession(db, { tabId, chatUrl });
 
   if (websiteKey) {
+    const existingBinding = await getWebsiteBinding(db, websiteKey);
+    const tabAlreadyBelongsToThisWebsite = Boolean(
+      currentSession && (currentContext.websiteKey || null) === websiteKey
+    );
+
+    // An unassigned Tab adopts the Website's current GPT. A Tab arriving from
+    // another context carries its own GPT and replaces the destination binding.
+    if (
+      !currentSession && !isPendingReplacement && existingBinding &&
+      existingBinding.conversationId !== conversationId
+    ) {
+      const winner = await getSession(db, existingBinding.conversationId);
+      if (winner) {
+        await replaceTabSession(db, { tabId, conversationId: winner.conversationId, websiteKey });
+        await syncWebsiteTabsToConversation(websiteKey, winner.conversationId);
+        return { ...makeSessionResponse(winner, tabId, websiteKey), redirectedToWinner: true };
+      }
+    }
+
+    const registration = await registerChatSession(db, { tabId, chatUrl });
+    const allowReplace = isPendingReplacement || movedFromAnotherWebsite ||
+      isSwitchingConversationInExistingTab || !tabAlreadyBelongsToThisWebsite;
+
     const committed = await commitWebsiteBinding(db, {
       conversationId,
       websiteKey,
-      allowReplace: allowWebsiteReplacement,
-      // A user changing the conversation inside an already-attached Tab is
-      // an explicit choice; only unassigned/pending Tabs are subject to the
-      // first-URL-wins race lock.
-      respectWinnerClaim: !isSwitchingConversationInExistingTab,
+      allowReplace,
+      // A GPT carried into a new Website is an explicit user choice. Same-site
+      // new-chat and pending replacement are also explicit replacements.
+      respectWinnerClaim: !(movedFromAnotherWebsite || isSwitchingConversationInExistingTab || isPendingReplacement),
       tabId,
       pageUrl: tab?.url || null
     });
 
     if (!committed.committed) {
-      const winnerId = committed.winnerConversationId;
-      const winner = winnerId ? await getSession(db, winnerId) : null;
-
-      if (winner && (!currentContext || isPendingReplacement)) {
-        await updateOrAttachWinner(db, tabId, winner, websiteKey);
+      const winner = committed.winnerConversationId
+        ? await getSession(db, committed.winnerConversationId)
+        : null;
+      if (winner) {
+        await replaceTabSession(db, { tabId, conversationId: winner.conversationId, websiteKey });
+        await syncWebsiteTabsToConversation(websiteKey, winner.conversationId);
         await deleteSessionIfUnreferenced(db, conversationId);
-        return {
-          ...makeSessionResponse(winner, tabId, websiteKey),
-          redirectedToWinner: true
-        };
+        return { ...makeSessionResponse(winner, tabId, websiteKey), redirectedToWinner: true };
       }
-
-      // A Tab that was already using a different GPT remains on its own page.
-      // The rejected new conversation is not bound to the Website.
       await deleteSessionIfUnreferenced(db, conversationId);
-      if (currentSession) {
-        return makeSessionResponse(currentSession, tabId, websiteKey);
-      }
-      return makeSessionResponse(winner, tabId, websiteKey);
+      if (currentSession) return makeSessionResponse(currentSession, tabId, websiteKey);
+      return makeSessionResponse(null, tabId, websiteKey);
     }
+
+    await replaceTabSession(db, { tabId, conversationId, websiteKey });
+    await updateTabActivity(db, tabId);
+    await syncWebsiteTabsToConversation(websiteKey, conversationId);
+    await refreshChatGPTLauncherAvailability(conversationId);
+    if (committed.replacedConversationId) {
+      await refreshChatGPTLauncherAvailability(committed.replacedConversationId);
+    }
+
+    const savedSession = await getSession(db, conversationId);
+    console.log("[Immersive ChatGPT] GPT conversation captured and Website synchronized:", {
+      tabId, websiteKey, conversationId, created: registration.created,
+      movedFromAnotherWebsite, wasPendingReplacement: isPendingReplacement
+    });
+    return makeSessionResponse(savedSession, tabId, websiteKey);
   }
 
-  await replaceTabSession(db, {
-    tabId,
-    conversationId
-  });
-  await updateTabActivity(db, tabId);
+  const registration = await registerChatSession(db, { tabId, chatUrl });
+  await replaceTabSession(db, { tabId, conversationId, websiteKey: null });
 
-  const savedSession = await getSession(db, conversationId);
-  console.log("[Immersive ChatGPT] GPT conversation captured:", {
-    tabId,
-    websiteKey,
-    conversationId,
-    created: registration.created,
-    role: getRole(savedSession, tabId),
-    wasPendingReplacement: isPendingReplacement,
-    websiteBindingCommitted: Boolean(websiteKey)
-  });
-
-  const response = makeSessionResponse(savedSession, tabId, websiteKey);
-  if (websiteKey) {
-    chrome.runtime.sendMessage({
-      type: "WEBSITE_SESSION_WINNER",
-      websiteKey,
+  if (isGlobalWorkspaceTab(tab) && !isChatGPTMainTab(tab)) {
+    const previousWorkspace = await setGlobalWorkspaceConversation(db, {
       conversationId,
-      chatUrl,
-      ownerTabId: tabId
-    }).catch(() => {});
-  }
-  return response;
-}
-
-async function updateOrAttachWinner(db, tabId, winner, websiteKey) {
-  const context = await getTabContext(db, tabId);
-  if (context?.pendingReplacement) {
-    await replaceTabSession(db, { tabId, conversationId: winner.conversationId });
-  } else if (!context) {
-    await attachTabToSession(db, { tabId, conversationId: winner.conversationId });
-  } else if (context.conversationId !== winner.conversationId) {
-    const existingSession = await getSession(db, context.conversationId);
-    if (!existingSession) {
-      await removeTabAndHandoff(db, tabId);
-      await attachTabToSession(db, { tabId, conversationId: winner.conversationId });
+      sourceTabId: tabId
+    });
+    await syncGlobalWorkspaceToTabs(conversationId);
+    const previousConversationId = previousWorkspace?.conversationId || previousWorkspace?.previousConversationId;
+    if (previousConversationId && previousConversationId !== conversationId) {
+      await deleteSessionIfUnreferenced(db, previousConversationId);
     }
   }
+
   await updateTabActivity(db, tabId);
-  return makeSessionResponse(winner, tabId, websiteKey);
+  const savedSession = await getSession(db, conversationId);
+  console.log("[Immersive ChatGPT] Global GPT conversation captured:", {
+    tabId, conversationId, created: registration.created,
+    globalWorkspace: isGlobalWorkspaceTab(tab)
+  });
+  return {
+    ...makeSessionResponse(savedSession, tabId, null),
+    globalWorkspace: isGlobalWorkspaceTab(tab)
+  };
 }
+
 
 /* =========================================
    4. Tab Navigation Relationship Updates
@@ -516,44 +706,68 @@ async function updateOrAttachWinner(db, tabId, winner, websiteKey) {
 async function handleTabWebsiteNavigation(tabId, url, { isActive = true } = {}) {
   const websiteKey = getWebsiteKey(url);
   const db = await getDatabase();
-  const context = await getTabContext(db, tabId);
+  let context = await getTabContext(db, tabId);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
 
   console.log("[Immersive ChatGPT] Tab navigation observed:", {
-    tabId,
-    url,
-    websiteKey,
+    tabId, url, websiteKey,
     hasGPTContext: Boolean(context?.conversationId),
-    pendingReplacement: context?.pendingReplacement === true
+    pendingReplacement: context?.pendingReplacement === true,
+    previousWebsiteKey: context?.websiteKey || null
   });
 
-  chrome.runtime.sendMessage({
-    type: "TAB_WEBSITE_CONTEXT_CHANGED",
-    tabId,
-    websiteKey
-  }).catch(() => {});
+  chrome.runtime.sendMessage({ type: "TAB_WEBSITE_CONTEXT_CHANGED", tabId, websiteKey }).catch(() => {});
 
-  // ChatGPT is the workspace host, not a Website. Its real conversation
-  // routes use the Website Launcher; its new-chat home does not use a Side Panel.
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === "https:" && parsed.hostname === "chatgpt.com") {
-      const conversationId = getConversationId(parsed.href);
-      if (conversationId) {
-        const launcherPath = `app/launcher.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
-        await chrome.sidePanel.setOptions({ tabId, path: launcherPath, enabled: true }).catch(() => {});
-      } else if (parsed.pathname === "/" || parsed.pathname === "") {
-        await chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
-      }
+  // ChatGPT's native page is not a Website. Its conversation URL is still
+  // remembered as this Tab's active GPT so navigating away can link that GPT.
+  if (isChatGPTMainTab({ url })) {
+    const conversationId = getConversationId(url);
+    if (conversationId) {
+      const chatUrl = `https://chatgpt.com/c/${conversationId}`;
+      await registerChatSession(db, { tabId, chatUrl });
+      await replaceTabSession(db, { tabId, conversationId, websiteKey: null });
+      const bindings = await getWebsiteBindingsByConversation(db, conversationId);
+      const launcherPath = `app/launcher.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
+      await chrome.sidePanel.setOptions({ tabId, path: launcherPath, enabled: bindings.length > 0 }).catch(() => {});
+      return;
     }
-  } catch {}
 
-  // Browser-internal pages do not erase an established Website binding for
-  // ordinary sessions. A pending replacement is different: it follows the
-  // Tab's latest location, so a non-website page clears its target Website.
+    // Leaving a native conversation for ChatGPT's new-chat home detaches this
+    // Tab from the old conversation. Existing Website bindings remain intact.
+    if (context && !context.pendingReplacement) {
+      await removeTabAndHandoff(db, tabId);
+    } else if (context?.pendingReplacement) {
+      await removeTabAndHandoff(db, tabId);
+    }
+    await chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
+    return;
+  }
+
   if (!websiteKey) {
     if (context?.pendingReplacement) {
+      if (!isGlobalWorkspaceTab(tab)) await restoreGlobalWorkspaceIfPending(tabId);
       await updatePendingReplacementWebsite(db, tabId, null);
-      console.log("[Immersive ChatGPT] Pending replacement has no Website target:", { tabId });
+      return;
+    }
+
+    if (context?.conversationId && isGlobalWorkspaceTab(tab)) {
+      const workspaceState = await getGlobalWorkspaceState(db);
+      // Do not let a second no-Website Tab cancel another Tab's in-flight
+      // global New Chat replacement by restoring its previous Conversation.
+      if (workspaceState.status === "pending") return;
+      const session = await getSession(db, context.conversationId);
+      if (session) {
+        await updateTabWebsiteKey(db, tabId, null);
+        const previousWorkspace = await setGlobalWorkspaceConversation(db, {
+          conversationId: session.conversationId,
+          sourceTabId: tabId
+        });
+        await syncGlobalWorkspaceToTabs(session.conversationId);
+        const previousId = previousWorkspace?.conversationId || previousWorkspace?.previousConversationId;
+        if (previousId && previousId !== session.conversationId) {
+          await deleteSessionIfUnreferenced(db, previousId);
+        }
+      }
     }
     return;
   }
@@ -564,97 +778,81 @@ async function handleTabWebsiteNavigation(tabId, url, { isActive = true } = {}) 
   }
 
   if (context?.pendingReplacement) {
-    // Keep this Tab's replacement pending and remember its latest website.
-    // Other websites' existing mappings are not deleted while waiting.
+    await restoreGlobalWorkspaceIfPending(tabId);
     await updatePendingReplacementWebsite(db, tabId, websiteKey, { forceClaim: true });
-    console.log("[Immersive ChatGPT] Pending replacement website updated:", {
-      tabId,
-      websiteKey
-    });
     return;
   }
 
-  if (!context?.conversationId) {
-    // A Tab without a GPT adopts the current mapping for this website.
-    const claim = await getCreationClaim(db, websiteKey);
-    if (claim?.type === "pending-replacement") {
-      console.log("[Immersive ChatGPT] Website is awaiting the first replacement URL:", websiteKey);
-      return;
-    }
-    const websiteSession = await getChatSessionByWebsite(db, websiteKey);
-    if (websiteSession) {
-      await attachTabToSession(db, {
-        tabId,
-        conversationId: websiteSession.conversationId
-      });
-      await updateTabActivity(db, tabId);
-      if (isActive) {
-        await recordWebsitePage(db, {
-          websiteKey,
-          conversationId: websiteSession.conversationId,
-          pageUrl: url
-        });
+  const currentSession = context?.conversationId
+    ? await getSession(db, context.conversationId)
+    : null;
+
+  if (!currentSession) {
+    if (context?.conversationId) await removeTabAndHandoff(db, tabId);
+    const binding = await getWebsiteBinding(db, websiteKey);
+    if (binding) {
+      const websiteSession = await getSession(db, binding.conversationId);
+      if (websiteSession) {
+        await replaceTabSession(db, { tabId, conversationId: websiteSession.conversationId, websiteKey });
+        await updateTabActivity(db, tabId);
+        if (isActive) await recordWebsitePage(db, { websiteKey, conversationId: websiteSession.conversationId, pageUrl: url });
+        await notifyTabSessionResolved(tabId, websiteSession.conversationId, websiteKey);
+        await syncWebsiteTabsToConversation(websiteKey, websiteSession.conversationId);
       }
-      const savedSession = await getSession(db, websiteSession.conversationId);
-      chrome.runtime.sendMessage({
-        type: "TAB_SESSION_RESOLVED",
-        tabId,
-        websiteKey,
-        conversationId: websiteSession.conversationId,
-        chatUrl: websiteSession.chatUrl,
-        role: getRole(savedSession, tabId)
-      }).catch(() => {});
-    } else if (claim?.type === "pending-replacement") {
-      console.log("[Immersive ChatGPT] Website is awaiting a replacement conversation:", websiteKey);
     }
     return;
   }
 
-  const session = await getSession(db, context.conversationId);
-  if (!session) {
-    await removeTabAndHandoff(db, tabId);
-    return;
-  }
+  const movedFromAnotherWebsite = (context.websiteKey || null) !== websiteKey;
+  const binding = await getWebsiteBinding(db, websiteKey);
+  const pendingClaim = await getCreationClaim(db, websiteKey);
 
-  const claim = await getCreationClaim(db, websiteKey);
-  const currentBinding = await getWebsiteBinding(db, websiteKey);
-  const bindingAlreadyMatches = currentBinding?.conversationId === session.conversationId;
-
-  // An active creation/replacement winner must not be overwritten by a stale
-  // already-open Tab that still displays an older GPT. Otherwise, a real Tab
-  // navigation adds this GPT to the destination website without removing any
-  // of its other website bindings.
   if (
-    !bindingAlreadyMatches &&
-    claim?.type === "pending-replacement"
+    !movedFromAnotherWebsite && !binding &&
+    pendingClaim?.type === "pending-replacement"
   ) {
+    // A stale same-Website Tab keeps showing its existing GPT while the
+    // replacement is pending, but cannot restore the just-released mapping.
     await updateTabActivity(db, tabId);
     return;
   }
 
-  if (!bindingAlreadyMatches) {
+  if (movedFromAnotherWebsite || !binding) {
+    // Navigation carries the current Tab's GPT into the destination Website,
+    // replacing its previous mapping while preserving the displaced GPT's
+    // other Website bindings.
     const result = await bindConversationToWebsite(
-      db,
-      session.conversationId,
-      websiteKey,
-      isActive ? url : null
+      db, currentSession.conversationId, websiteKey, isActive ? url : null
     );
-    console.log("[Immersive ChatGPT] Website binding added or replaced:", {
-      tabId,
-      role: getRole(session, tabId),
-      conversationId: session.conversationId,
-      websiteKey,
-      displacedConversationId: result.replacedConversationId || null,
-      conflict: result.conflict === true
+    await updateTabWebsiteKey(db, tabId, websiteKey);
+    await syncWebsiteTabsToConversation(websiteKey, currentSession.conversationId);
+    await refreshChatGPTLauncherAvailability(currentSession.conversationId);
+    if (result.replacedConversationId) {
+      await refreshChatGPTLauncherAvailability(result.replacedConversationId);
+    }
+    console.log("[Immersive ChatGPT] Current Tab GPT took over Website mapping:", {
+      tabId, websiteKey, conversationId: currentSession.conversationId,
+      displacedConversationId: result.replacedConversationId || null
     });
-  } else if (isActive) {
-    await recordWebsitePage(db, {
-      websiteKey,
-      conversationId: session.conversationId,
-      pageUrl: url
-    });
+    return;
   }
 
+  if (binding.conversationId !== currentSession.conversationId) {
+    // Same Website means its current mapping wins. This is the synchronization
+    // rule that prevents two Tabs on one Website from displaying different GPTs.
+    const websiteSession = await getSession(db, binding.conversationId);
+    if (websiteSession) {
+      await replaceTabSession(db, { tabId, conversationId: websiteSession.conversationId, websiteKey });
+      await syncWebsiteTabsToConversation(websiteKey, websiteSession.conversationId);
+      await notifyTabSessionResolved(tabId, websiteSession.conversationId, websiteKey);
+      return;
+    }
+  }
+
+  await updateTabWebsiteKey(db, tabId, websiteKey);
+  if (isActive) {
+    await recordWebsitePage(db, { websiteKey, conversationId: currentSession.conversationId, pageUrl: url });
+  }
   await updateTabActivity(db, tabId);
 }
 
@@ -670,8 +868,13 @@ async function beginChatGPTNewChat(tabId, expectedConversationId) {
   const result = await beginSessionReplacement(db, {
     tabId,
     expectedConversationId,
-    currentWebsiteKey
+    currentWebsiteKey,
+    globalWorkspace: isGlobalWorkspaceTab(tab) && !isChatGPTMainTab(tab)
   });
+
+  if (result.globalWorkspacePending) {
+    await notifyGlobalWorkspacePending(result.previousConversationId || expectedConversationId);
+  }
 
   // beginSessionReplacement now atomically detaches this Tab, releases only
   // the matching current Website binding, updates Owner state, and stores the
@@ -707,7 +910,6 @@ async function adoptWebsiteSession(tabId, websiteKey, conversationId) {
   const db = await getDatabase();
   const tab = await chrome.tabs.get(tabId);
   const actualWebsiteKey = getTabWebsiteKey(tab);
-
   if (!websiteKey || actualWebsiteKey !== websiteKey) {
     return { success: false, switchToWinner: false, reason: "website-changed" };
   }
@@ -717,29 +919,15 @@ async function adoptWebsiteSession(tabId, websiteKey, conversationId) {
     return { success: false, switchToWinner: false, reason: "winner-no-longer-bound" };
   }
 
-  const context = await getTabContext(db, tabId);
-
-  if (context && !context.pendingReplacement && context.conversationId !== conversationId) {
-    // An already-open GPT page stays on its existing conversation.
-    return { success: true, switchToWinner: false, reason: "existing-tab-session-preserved" };
-  }
-
-  if (context?.pendingReplacement) {
-    await replaceTabSession(db, { tabId, conversationId });
-  } else if (!context) {
-    await attachTabToSession(db, { tabId, conversationId });
-  }
-
+  await replaceTabSession(db, { tabId, conversationId, websiteKey });
   await updateTabActivity(db, tabId);
   const savedWinner = await getSession(db, conversationId);
-
   return {
     success: true,
     switchToWinner: true,
     ...makeSessionResponse(savedWinner, tabId, websiteKey)
   };
 }
-
 
 
 /* =========================================
@@ -887,7 +1075,7 @@ async function openLinkedWebsite(tabId, conversationId, websiteKey) {
     });
   }
 
-  await replaceTabSession(db, { tabId, conversationId });
+  await replaceTabSession(db, { tabId, conversationId, websiteKey });
 
   const panelPath = `app/app.html?tabId=${encodeURIComponent(tabId)}&build=${encodeURIComponent(chrome.runtime.getManifest().version)}`;
   await chrome.sidePanel.setOptions({ tabId, path: panelPath, enabled: true });
@@ -1029,6 +1217,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
     if (!websiteKey) return;
     const context = await getTabContext(db, tabId);
     if (!context?.conversationId || context.pendingReplacement) return;
+    if ((context.websiteKey || null) !== websiteKey) return;
     await recordWebsitePage(db, {
       websiteKey,
       conversationId: context.conversationId,
@@ -1043,6 +1232,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   enqueueMutation(async () => {
     const db = await getDatabase();
     const result = await removeTabAndHandoff(db, tabId);
+    if (result.globalWorkspaceRestoredConversationId) {
+      await syncGlobalWorkspaceToTabs(result.globalWorkspaceRestoredConversationId);
+    }
 
     if (result.removed) {
       console.log("[Immersive ChatGPT] Tab relationship removed:", result);
@@ -1072,16 +1264,16 @@ async function reconcilePersistedTabContexts() {
     getAllTabContexts(db)
   ]);
 
-  const liveTabIds = new Set(
-    (tabs || []).map(tab => tab.id).filter(Number.isInteger)
-  );
-
-  const staleContexts = (contexts || []).filter(
-    context => !liveTabIds.has(context.tabId)
-  );
+  const liveTabs = (tabs || []).filter(tab => Number.isInteger(tab.id));
+  const liveTabById = new Map(liveTabs.map(tab => [tab.id, tab]));
+  const liveTabIds = new Set(liveTabById.keys());
+  const staleContexts = (contexts || []).filter(context => !liveTabIds.has(context.tabId));
 
   for (const context of staleContexts) {
     const result = await removeTabAndHandoff(db, context.tabId);
+    if (result.globalWorkspaceRestoredConversationId) {
+      await syncGlobalWorkspaceToTabs(result.globalWorkspaceRestoredConversationId);
+    }
     console.log("[Immersive ChatGPT] Stale Tab context reconciled:", {
       tabId: context.tabId,
       pendingReplacement: context.pendingReplacement === true,
@@ -1089,9 +1281,93 @@ async function reconcilePersistedTabContexts() {
     });
   }
 
+  const websiteGroups = new Map();
+  const globalCandidates = [];
+  const chatGPTTabs = [];
+
+  for (const context of contexts || []) {
+    const tab = liveTabById.get(context.tabId);
+    if (!tab) continue;
+
+    if (context.pendingReplacement) {
+      await updatePendingReplacementWebsite(db, context.tabId, getTabWebsiteKey(tab));
+      continue;
+    }
+
+    const websiteKey = getTabWebsiteKey(tab);
+    await updateTabWebsiteKey(db, context.tabId, websiteKey);
+
+    if (isChatGPTMainTab(tab)) {
+      chatGPTTabs.push(tab);
+      continue;
+    }
+
+    if (websiteKey) {
+      if (!websiteGroups.has(websiteKey)) websiteGroups.set(websiteKey, []);
+      websiteGroups.get(websiteKey).push({ context, tab });
+    } else if (isGlobalWorkspaceTab(tab) && context.conversationId) {
+      globalCandidates.push({ context, tab });
+    }
+  }
+
+  // Upgrade V0.6.0's independent per-Tab contexts into one authoritative
+  // conversation per Website. Existing Website bindings take precedence;
+  // otherwise the most recently active attached Tab establishes the mapping.
+  for (const [websiteKey, group] of websiteGroups) {
+    let winner = await getChatSessionByWebsite(db, websiteKey);
+    if (!winner) {
+      group.sort((a, b) =>
+        (b.context.lastActiveAt || 0) - (a.context.lastActiveAt || 0) || a.tab.id - b.tab.id
+      );
+      const candidateId = group.find(item => item.context.conversationId)?.context.conversationId;
+      if (candidateId) {
+        const candidate = await getSession(db, candidateId);
+        if (candidate) {
+          await bindConversationToWebsite(
+            db, candidateId, websiteKey, group[0].tab.url || group[0].tab.pendingUrl || null
+          );
+          winner = candidate;
+        }
+      }
+    }
+    if (winner) await syncWebsiteTabsToConversation(websiteKey, winner.conversationId);
+  }
+
+  // A pre-existing global pointer is authoritative. On first upgrade, the
+  // most recently active no-Website Tab seeds the shared global workspace.
+  let globalWorkspace = await getGlobalWorkspaceState(db);
+  if (!globalWorkspace.conversationId && globalWorkspace.status !== "pending" && globalCandidates.length) {
+    globalCandidates.sort((a, b) =>
+      (b.context.lastActiveAt || 0) - (a.context.lastActiveAt || 0) || a.tab.id - b.tab.id
+    );
+    const candidateId = globalCandidates[0].context.conversationId;
+    if (candidateId && await getSession(db, candidateId)) {
+      await setGlobalWorkspaceConversation(db, {
+        conversationId: candidateId,
+        sourceTabId: globalCandidates[0].tab.id
+      });
+      globalWorkspace = await getGlobalWorkspaceState(db);
+    }
+  }
+  if (globalWorkspace.conversationId) {
+    await syncGlobalWorkspaceToTabs(globalWorkspace.conversationId);
+  }
+
+  // ChatGPT native tabs keep their own main-page conversation, while the
+  // launcher is enabled only when that conversation has Website bindings.
+  const chatGPTTabById = new Map(chatGPTTabs.map(tab => [tab.id, tab]));
+  for (const tab of liveTabs) {
+    if (isChatGPTMainTab(tab)) chatGPTTabById.set(tab.id, tab);
+  }
+  for (const tab of chatGPTTabById.values()) {
+    await handleTabWebsiteNavigation(tab.id, tab.url || tab.pendingUrl || "", { isActive: tab.active === true });
+  }
+
   console.log("[Immersive ChatGPT] Tab context reconciliation completed:", {
     liveTabs: liveTabIds.size,
-    staleContextsRemoved: staleContexts.length
+    staleContextsRemoved: staleContexts.length,
+    websiteGroups: websiteGroups.size,
+    globalWorkspaceConversationId: globalWorkspace.conversationId || null
   });
 }
 
@@ -1290,13 +1566,32 @@ chrome.action.onClicked.addListener(tab => {
     ? getConversationFromTabUrl(currentUrl)
     : null;
 
-  // ChatGPT's native new-chat home has no conversation URL: show only the
-  // Floating UI and do not create a duplicate ChatGPT Side Panel.
+  // ChatGPT's native home has no conversation URL; show only Floating UI.
   if (isChatGPTHost && !currentConversationId) {
-    toggleFloatingControlCenter(tabId).then(() => {
-      console.log("[Immersive ChatGPT] ChatGPT home Floating UI toggled:", { tabId });
-    }).catch(error => {
+    toggleFloatingControlCenter(tabId).catch(error => {
       console.error("[Immersive ChatGPT] ChatGPT home Floating UI failed:", error);
+    });
+    return;
+  }
+
+  // For a ChatGPT conversation, Side Panel availability is preconfigured by
+  // navigation/binding reconciliation. Calling open immediately preserves the
+  // toolbar-click user gesture. If no Websites are linked, the panel is
+  // disabled and the rejected open falls back to Floating UI only.
+  if (isChatGPTHost && currentConversationId) {
+    chrome.sidePanel.open({ tabId }).then(() => {
+      setPanelOpenState(tabId, true);
+      ensureFloatingControlCenterInjected(tabId).catch(error => {
+        console.warn("[Immersive ChatGPT] Page helper injection failed:", error);
+      });
+      console.log("[Immersive ChatGPT] Linked-chat Website Launcher opened:", { tabId, conversationId: currentConversationId });
+    }).catch(error => {
+      console.log("[Immersive ChatGPT] ChatGPT Side Panel unavailable; showing Floating UI only:", {
+        tabId, conversationId: currentConversationId, reason: error?.message || String(error)
+      });
+      toggleFloatingControlCenter(tabId).catch(floatingError => {
+        console.error("[Immersive ChatGPT] Unlinked ChatGPT Floating UI failed:", floatingError);
+      });
     });
     return;
   }

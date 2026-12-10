@@ -9,6 +9,7 @@
   let currentWebsiteKey = null;
   let currentConversationId = null;
   let replacementStartInFlight = false;
+  let sessionResolutionRevision = 0;
 
   function getSafeChatUrl(value) {
     try {
@@ -186,8 +187,23 @@
       return;
     }
 
+    if (message.type === "GLOBAL_WORKSPACE_PENDING") {
+      if (message.tabId !== tabId) return;
+      sessionResolutionRevision += 1;
+      currentConversationId = null;
+      currentWebsiteKey = null;
+      const frame = document.getElementById("chatgpt-frame");
+      if (frame && frame.src !== DEFAULT_CHAT_URL) frame.src = DEFAULT_CHAT_URL;
+      console.log("[Immersive ChatGPT] Global workspace is awaiting its replacement conversation:", {
+        tabId,
+        previousConversationId: message.previousConversationId || null
+      });
+      return;
+    }
+
     if (message.type === "TAB_SESSION_RESOLVED") {
       if (message.tabId !== tabId) return;
+      sessionResolutionRevision += 1;
       if (typeof message.chatUrl !== "string" || !isValidConversationUrl(message.chatUrl)) return;
 
       const frame = document.getElementById("chatgpt-frame");
@@ -253,10 +269,15 @@
     }
 
     try {
+      const requestRevision = sessionResolutionRevision;
       const state = await chrome.runtime.sendMessage({
         type: "GET_INITIAL_CHAT_STATE",
         tabId
       });
+
+      // A cross-Tab synchronization can arrive while the initial lookup is
+      // pending. Never let the older lookup overwrite that newer resolution.
+      if (requestRevision !== sessionResolutionRevision) return;
 
       if (!state?.success) {
         throw new Error(state?.error || "Background did not return a chat state.");

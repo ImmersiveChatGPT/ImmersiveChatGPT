@@ -52,6 +52,26 @@ export async function getAllTabContexts(db) {
   return result || [];
 }
 
+export function updateTabWebsiteKey(db, tabId, websiteKey) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["tabContexts"], "readwrite");
+    const store = tx.objectStore("tabContexts");
+    let updated = false;
+    const request = store.get(tabId);
+    request.onsuccess = () => {
+      const context = request.result || null;
+      if (!context) return;
+      context.websiteKey = websiteKey || null;
+      context.lastActiveAt = Date.now();
+      store.put(context);
+      updated = true;
+    };
+    request.onerror = () => tx.abort();
+    tx.oncomplete = () => resolve(updated);
+    tx.onabort = () => reject(tx.error || new Error("Tab Website context update aborted."));
+  });
+}
+
 
 /* =========================================
    1A. Begin New-Chat Replacement
@@ -67,17 +87,18 @@ export async function getAllTabContexts(db) {
  */
 export function beginSessionReplacement(
   db,
-  { tabId, expectedConversationId, currentWebsiteKey = null }
+  { tabId, expectedConversationId, currentWebsiteKey = null, globalWorkspace = false }
 ) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims"],
+      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims", "workspaceState"],
       "readwrite"
     );
     const sessions = tx.objectStore("chatSessions");
     const bindings = tx.objectStore("websiteBindings");
     const contexts = tx.objectStore("tabContexts");
     const claims = tx.objectStore("creationClaims");
+    const workspace = tx.objectStore("workspaceState");
 
     let result = { success: false, reason: "no-context" };
     let failure = null;
@@ -121,6 +142,7 @@ export function beginSessionReplacement(
         lifecycleState: "pending-replacement",
         previousConversationId,
         replacementWebsiteKey,
+        websiteKey: replacementWebsiteKey,
         replacementStartedAt: now,
         lastActiveAt: now
       });
@@ -165,6 +187,34 @@ export function beginSessionReplacement(
           }
         }
 
+        let globalWorkspacePending = false;
+        if (globalWorkspace && !replacementWebsiteKey) {
+          const workspaceRequest = workspace.get("global");
+          workspaceRequest.onsuccess = () => {
+            const state = workspaceRequest.result || null;
+            const workspaceIsEmpty = !state || state.status === "empty";
+            const workspaceOwnsThisConversation =
+              state?.status === "ready" && state.conversationId === previousConversationId;
+            const alreadyPendingForThisTab =
+              state?.status === "pending" && state.sourceTabId === tabId;
+
+            if (workspaceIsEmpty || workspaceOwnsThisConversation) {
+              workspace.put({
+                key: "global",
+                status: "pending",
+                conversationId: null,
+                sourceTabId: tabId,
+                previousConversationId,
+                updatedAt: now
+              });
+              globalWorkspacePending = true;
+            } else if (alreadyPendingForThisTab) {
+              globalWorkspacePending = true;
+            }
+          };
+          workspaceRequest.onerror = () => abortWith(workspaceRequest.error);
+        }
+
         if (!session) {
           result = {
             success: true,
@@ -172,7 +222,8 @@ export function beginSessionReplacement(
             previousWebsiteKey: replacementWebsiteKey,
             replacementWebsiteKey,
             releasedBinding,
-            previousSessionFound: false
+            previousSessionFound: false,
+            globalWorkspacePending
           };
           return;
         }
@@ -181,7 +232,8 @@ export function beginSessionReplacement(
         // its Website binding have been removed, all within this transaction.
         let remainingTabs = null;
         let remainingBindings = null;
-        let pendingQueries = 2;
+        let workspaceState = null;
+        let pendingQueries = 3;
 
         const finishReferenceCheck = () => {
           pendingQueries -= 1;
@@ -189,8 +241,10 @@ export function beginSessionReplacement(
 
           const tabs = remainingTabs || [];
           const sites = remainingBindings || [];
+          const globalWorkspacePreserved = workspaceState?.conversationId === previousConversationId ||
+            (workspaceState?.status === "pending" && workspaceState?.previousConversationId === previousConversationId);
 
-          if (tabs.length === 0 && sites.length === 0) {
+          if (tabs.length === 0 && sites.length === 0 && !globalWorkspacePreserved) {
             // Only the extension's local metadata is removed. ChatGPT account
             // history is never touched by this extension.
             sessions.delete(previousConversationId);
@@ -218,7 +272,9 @@ export function beginSessionReplacement(
             releasedBinding,
             remainingWebsiteCount: sites.length,
             remainingTabCount: tabs.length,
-            previousSessionPreserved: tabs.length > 0 || sites.length > 0
+            previousSessionPreserved: tabs.length > 0 || sites.length > 0 || globalWorkspacePreserved,
+            globalWorkspacePending,
+            globalWorkspacePreserved
           };
         };
 
@@ -235,6 +291,13 @@ export function beginSessionReplacement(
           finishReferenceCheck();
         };
         bindingsRequest.onerror = () => abortWith(bindingsRequest.error);
+
+        const workspaceStateRequest = workspace.get("global");
+        workspaceStateRequest.onsuccess = () => {
+          workspaceState = workspaceStateRequest.result || null;
+          finishReferenceCheck();
+        };
+        workspaceStateRequest.onerror = () => abortWith(workspaceStateRequest.error);
       };
 
       const sessionRequest = sessions.get(previousConversationId);
@@ -290,6 +353,7 @@ export function updatePendingReplacementWebsite(db, tabId, websiteKey, { forceCl
       const now = Date.now();
 
       context.replacementWebsiteKey = nextWebsiteKey;
+      context.websiteKey = nextWebsiteKey;
       context.lifecycleState = "pending-replacement";
       context.lastActiveAt = now;
       contexts.put(context);
@@ -384,7 +448,7 @@ export function updatePendingReplacementWebsite(db, tabId, websiteKey, { forceCl
  * The existing owner is preserved while its Tab is still attached.
  * If the stored owner is no longer attached, the first live Tab becomes owner.
  */
-export function attachTabToSession(db, { tabId, conversationId }) {
+export function attachTabToSession(db, { tabId, conversationId, websiteKey = null }) {
   if (!Number.isInteger(tabId) || !conversationId) {
     return Promise.reject(new Error("Invalid Tab or Conversation ID."));
   }
@@ -442,6 +506,8 @@ export function attachTabToSession(db, { tabId, conversationId }) {
           result = {
             tabId,
             conversationId,
+            websiteKey: websiteKey || null,
+            pendingReplacement: false,
             lastActiveAt: Date.now()
           };
 
@@ -482,19 +548,19 @@ export function attachTabToSession(db, { tabId, conversationId }) {
  * The old GPT is handed to one of its remaining Viewers if needed.
  * The new GPT's owner is preserved if already active.
  */
-export async function replaceTabSession(db, { tabId, conversationId }) {
+export async function replaceTabSession(db, { tabId, conversationId, websiteKey = null }) {
   const current = await getTabContext(db, tabId);
 
   // A pending-replacement context has already been detached from its old GPT.
   if (current?.pendingReplacement) {
-    return attachTabToSession(db, { tabId, conversationId });
+    return attachTabToSession(db, { tabId, conversationId, websiteKey });
   }
 
   if (current && current.conversationId !== conversationId) {
     await removeTabAndHandoff(db, tabId);
   }
 
-  return attachTabToSession(db, { tabId, conversationId });
+  return attachTabToSession(db, { tabId, conversationId, websiteKey });
 }
 
 
@@ -543,7 +609,7 @@ export function updateTabActivity(db, tabId) {
 export function removeTabAndHandoff(db, tabId) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims"],
+      ["chatSessions", "websiteBindings", "tabContexts", "creationClaims", "workspaceState"],
       "readwrite"
     );
     const completion = transactionDone(tx);
@@ -551,6 +617,7 @@ export function removeTabAndHandoff(db, tabId) {
     const bindings = tx.objectStore("websiteBindings");
     const contexts = tx.objectStore("tabContexts");
     const claims = tx.objectStore("creationClaims");
+    const workspace = tx.objectStore("workspaceState");
 
     let result = { removed: false };
     let failure = null;
@@ -565,7 +632,44 @@ export function removeTabAndHandoff(db, tabId) {
       if (context.pendingReplacement) {
         const websiteKey = context.replacementWebsiteKey || null;
         if (!websiteKey) {
-          result = { removed: true, pendingReplacementRemoved: true };
+          const workspaceRequest = workspace.get("global");
+          workspaceRequest.onsuccess = () => {
+            const state = workspaceRequest.result || null;
+            if (state?.status === "pending" && state.sourceTabId === tabId) {
+              const previousConversationId = state.previousConversationId || null;
+              if (previousConversationId) {
+                const previousSessionRequest = sessions.get(previousConversationId);
+                previousSessionRequest.onsuccess = () => {
+                  const previousSession = previousSessionRequest.result || null;
+                  if (previousSession) {
+                    workspace.put({
+                      key: "global",
+                      status: "ready",
+                      conversationId: previousConversationId,
+                      sourceTabId: null,
+                      previousConversationId: null,
+                      updatedAt: Date.now()
+                    });
+                    result = {
+                      removed: true,
+                      pendingReplacementRemoved: true,
+                      globalWorkspaceRestoredConversationId: previousConversationId
+                    };
+                  } else {
+                    workspace.put({ key: "global", status: "empty", conversationId: null, updatedAt: Date.now() });
+                    result = { removed: true, pendingReplacementRemoved: true, globalWorkspaceRestoredConversationId: null };
+                  }
+                };
+                previousSessionRequest.onerror = () => { failure = previousSessionRequest.error; tx.abort(); };
+              } else {
+                workspace.put({ key: "global", status: "empty", conversationId: null, updatedAt: Date.now() });
+                result = { removed: true, pendingReplacementRemoved: true, globalWorkspaceRestoredConversationId: null };
+              }
+            } else {
+              result = { removed: true, pendingReplacementRemoved: true };
+            }
+          };
+          workspaceRequest.onerror = () => { failure = workspaceRequest.error; tx.abort(); };
           return;
         }
 
@@ -614,13 +718,16 @@ export function removeTabAndHandoff(db, tabId) {
 
         let remainingTabs = null;
         let remainingBindings = null;
-        let reads = 2;
+        let workspaceState = null;
+        let reads = 3;
         const finish = () => {
           reads -= 1;
           if (reads !== 0) return;
 
           const tabs = remainingTabs || [];
           const sites = remainingBindings || [];
+          const isGlobalWorkspace = workspaceState?.conversationId === conversationId ||
+            (workspaceState?.status === "pending" && workspaceState?.previousConversationId === conversationId);
           const now = Date.now();
 
           if (tabs.length > 0) {
@@ -641,16 +748,17 @@ export function removeTabAndHandoff(db, tabId) {
             return;
           }
 
-          if (sites.length > 0) {
-            // No open Tabs, but one or more websites still refer to this GPT.
+          if (sites.length > 0 || isGlobalWorkspace) {
+            // No open Tabs, but a Website or the global workspace still refers to this GPT.
             session.ownerTabId = null;
-            session.status = "bound";
+            session.status = sites.length > 0 ? "bound" : "detached";
             session.updatedAt = now;
             sessions.put(session);
             result = {
               removed: true,
               sessionPreserved: true,
-              bindingPreserved: true,
+              bindingPreserved: sites.length > 0,
+              globalWorkspacePreserved: isGlobalWorkspace,
               remainingWebsiteCount: sites.length,
               conversationId
             };
@@ -672,6 +780,10 @@ export function removeTabAndHandoff(db, tabId) {
         const bindingsRequest = bindings.index("byConversationId").getAll(conversationId);
         bindingsRequest.onsuccess = () => { remainingBindings = bindingsRequest.result || []; finish(); };
         bindingsRequest.onerror = () => { failure = bindingsRequest.error; tx.abort(); };
+
+        const workspaceRequest = workspace.get("global");
+        workspaceRequest.onsuccess = () => { workspaceState = workspaceRequest.result || null; finish(); };
+        workspaceRequest.onerror = () => { failure = workspaceRequest.error; tx.abort(); };
       };
       sessionRequest.onerror = () => { failure = sessionRequest.error; tx.abort(); };
     };

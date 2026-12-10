@@ -4,7 +4,7 @@
 ========================================= */
 
 const DB_NAME = "immersive-chatgpt";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 let databasePromise = null;
 
@@ -63,6 +63,12 @@ export function openDatabase() {
 
       if (!db.objectStoreNames.contains("creationClaims")) {
         db.createObjectStore("creationClaims", { keyPath: "websiteKey" });
+      }
+
+      // A single global GPT workspace is shared by Tabs without a Website.
+      // This is independent of Website -> Conversation bindings.
+      if (!db.objectStoreNames.contains("workspaceState")) {
+        db.createObjectStore("workspaceState", { keyPath: "key" });
       }
 
       // V1 stored a single websiteKey on each session. Migrate that legacy

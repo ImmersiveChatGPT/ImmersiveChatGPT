@@ -197,7 +197,7 @@
 
           <footer class="ic-trial-offer" aria-label="Free trial and future pricing">
             <div class="ic-trial-label">FREE TRIAL</div>
-            <p class="ic-trial-copy">After the trial, a one-time payment of <strong>${formatOneTimePrice()}</strong> unlocks continued use, ongoing maintenance, and future updates.</p>
+            <p class="ic-trial-copy">After the trial, pay <strong>${formatOneTimePrice()}</strong> as a one-time fee to unlock permanent use, ongoing maintenance, and future updates.</p>
           </footer>
         </div>
       </section>
