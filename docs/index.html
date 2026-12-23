@@ -1,29 +1,72 @@
-Immersive ChatGPT
-Use ChatGPT in Chrome’s native side panel and automatically restore the conversation linked to each website.
-
-Immersive ChatGPT is a Chrome extension for the existing ChatGPT website. It helps you browse, research, study, code, and work online without repeatedly switching tabs or searching your ChatGPT history.
-
-Chrome Web Store listing
-Source code on GitHub
-How it works
-ChatGPT alongside any supported website
-Open the existing ChatGPT website in Chrome's native side panel, alongside the page you are viewing.
-
-Website-based conversation memory
-Return to a website and automatically reopen its linked ChatGPT conversation. Tabs displaying the same website share its linked conversation, and one conversation can be associated with multiple websites.
-
-Automatic sidebar visibility
-ChatGPT's own navigation sidebar can be hidden automatically and revealed by hovering over it, reducing unnecessary clicks in the narrow side panel.
-
-Restore your working environment
-From a linked ChatGPT conversation, open associated websites and return to the last visited pages saved by the extension.
-
-Who it is useful for
-Researchers who want to keep investigation notes and conversations connected to the websites they explore.
-Students who want to reopen a relevant ChatGPT conversation while reading learning materials.
-Developers who use ChatGPT while working through documentation, repositories, or web-based tools.
-Professionals who use ChatGPT alongside online applications and switch between websites throughout their work.
-About the project
-Immersive ChatGPT works with the existing ChatGPT website. It is an independent browser extension, not a separate AI model or an official OpenAI product. Its source code and technical documentation are available in the public GitHub repository.
-
-Immersive ChatGPT · Project documentation
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Immersive ChatGPT — Chrome Side Panel with Website-Linked Chats</title>
+  <meta name="description" content="Immersive ChatGPT is a Chrome extension that keeps ChatGPT beside your current webpage, remembers conversations linked to websites, and restores them automatically across browsing sessions.">
+  <meta name="robots" content="index, follow">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Immersive ChatGPT — Chrome Side Panel with Website-Linked Chats">
+  <meta property="og:description" content="Use ChatGPT alongside the web, automatically restore website-linked conversations, synchronize same-site tabs, and resume your work.">
+  <style>
+    :root { color-scheme: light dark; --bg: #fafaf9; --fg: #171717; --muted: #575757; --line: #d9d9d5; --link: #1858a0; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #151515; --fg: #f2f2f2; --muted: #b8b8b8; --line: #383838; --link: #94c4ff; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+    main, footer { width: min(100% - 40px, 760px); margin-inline: auto; }
+    main { padding: 76px 0 40px; }
+    h1 { font-size: clamp(40px, 7vw, 60px); line-height: 1.08; letter-spacing: -.045em; margin: 0 0 22px; }
+    .lead { font-size: 21px; line-height: 1.5; margin: 0 0 26px; }
+    p { margin: 0 0 18px; }
+    nav { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 24px 0 42px; }
+    a { color: var(--link); text-underline-offset: 4px; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: 4px; }
+    section { padding: 26px 0 12px; border-top: 1px solid var(--line); }
+    h2 { font-size: 25px; line-height: 1.3; letter-spacing: -.025em; margin: 0 0 18px; }
+    h3 { font-size: 18px; line-height: 1.35; margin: 22px 0 5px; }
+    ul { padding-left: 22px; margin: 0 0 18px; }
+    li + li { margin-top: 6px; }
+    footer { border-top: 1px solid var(--line); padding: 20px 0 36px; font-size: 14px; color: var(--muted); }
+    @media (max-width: 540px) { main { padding-top: 44px; } .lead { font-size: 19px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Immersive ChatGPT</h1>
+      <p class="lead">Use ChatGPT in Chrome’s native side panel and automatically restore the conversation linked to each website.</p>
+      <p>Immersive ChatGPT is a Chrome extension for the existing ChatGPT website. It helps you browse, research, study, code, and work online without repeatedly switching tabs or searching your ChatGPT history.</p>
+      <nav aria-label="Project resources">
+        <a href="https://chromewebstore.google.com/detail/eabiljfmhhclpkknkddfcipchocfekaf">Chrome Web Store listing</a>
+        <a href="https://github.com/ImmersiveChatGPT/ImmersiveChatGPT">Source code on GitHub</a>
+      </nav>
+    </header>
+    <section aria-labelledby="features">
+      <h2 id="features">How it works</h2>
+      <h3>ChatGPT alongside any supported website</h3>
+      <p>Open the existing ChatGPT website in Chrome's native side panel, alongside the page you are viewing.</p>
+      <h3>Website-based conversation memory</h3>
+      <p>Return to a website and automatically reopen its linked ChatGPT conversation. Tabs displaying the same website share its linked conversation, and one conversation can be associated with multiple websites.</p>
+      <h3>Automatic sidebar visibility</h3>
+      <p>ChatGPT's own navigation sidebar can be hidden automatically and revealed by hovering over it, reducing unnecessary clicks in the narrow side panel.</p>
+      <h3>Restore your working environment</h3>
+      <p>From a linked ChatGPT conversation, open associated websites and return to the last visited pages saved by the extension.</p>
+    </section>
+    <section aria-labelledby="uses">
+      <h2 id="uses">Who it is useful for</h2>
+      <ul>
+        <li>Researchers who want to keep investigation notes and conversations connected to the websites they explore.</li>
+        <li>Students who want to reopen a relevant ChatGPT conversation while reading learning materials.</li>
+        <li>Developers who use ChatGPT while working through documentation, repositories, or web-based tools.</li>
+        <li>Professionals who use ChatGPT alongside online applications and switch between websites throughout their work.</li>
+      </ul>
+    </section>
+    <section aria-labelledby="project">
+      <h2 id="project">About the project</h2>
+      <p>Immersive ChatGPT works with the existing ChatGPT website. It is an independent browser extension, not a separate AI model or an official OpenAI product. Its source code and technical documentation are available in the public GitHub repository.</p>
+    </section>
+  </main>
+  <footer>Immersive ChatGPT · Project documentation</footer>
+</body>
+</html>
